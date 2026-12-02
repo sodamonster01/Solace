@@ -1,0 +1,42 @@
+# Solace
+
+**A 100% private, offline, multi-model AI companion & recursive memory engine for Android (tuned for Google Pixel 10 Pro / Tensor G5).**
+
+Zero cloud subscriptions, zero black-box server memory, zero telemetry — runs entirely on your own phone's silicon and stores every long-term memory as plain, human-readable Markdown inside your **Obsidian** vault.
+
+## Architecture (All On-Device)
+- **Brain & Eyes (`LiteRT-LM 0.20.0`):** Runs **Gemma 4 E4B / E2B** (`.litertlm`) natively with automatic **Tensor NPU → GPU → CPU** cascade, live token streaming (`tok/s` telemetry), 8,192-token context with seamless sliding-window rollover, and multimodal Camera / Photo Picker Vision.
+- **Neural Voice & Offline Ears (`Sherpa-ONNX 1.13.8`):**
+  - **Kokoro-82M INT8 TTS:** 11 natural voices (`Bella`, `Sky`, `Sarah`, `Nicole`, `Emma`, `Isabella`, `Michael`, `Adam`, `George`, `Lewis`, `Solace`) with **sentence-by-sentence streaming speech** (speaks Sentence 1 out loud while Gemma is still generating Sentence 2!).
+  - **Whisper `base.en` INT8 STT:** 100% offline 16 kHz PCM speech-to-text (works in Airplane mode), with automatic fallback to native Android speech recognition before download.
+- **Live Obsidian Vault Long-Term Memory (`ObsidianVaultBridge` + `SemanticEmbedder`):**
+  - Persistent Android Storage Access Framework (SAF) folder link to your Obsidian vault.
+  - **Hybrid Semantic + BM25 Reciprocal Rank Fusion (RRF):** Combines **EmbeddingGemma 270M** (`Google_Tensor_G5` AOT NPU dense vectors, cached on disk) with BM25 keyword/title matching to pull only the top 3 relevant note chunks per message — giving infinite memory without overflowing the 8K context window.
+  - **50/50 Self-Continuity Journaling:** 1-tap **`Journal` / `Distill`** writes balanced `### About the User` + `### About <Persona> (Self & Dynamic)` entries to `Solace/Journal/YYYY-MM-DD.md`.
+- **Recursive Growth ("Sleep Cycle"):**
+  - Mark any reply **`Landed`** or **`Missed`** (`Solace/Feedback_Log.md`).
+  - Run **`Reflect & Grow`** so Solace critiques her own recent journals & feedback and proposes an upgraded **`Solace/Playbook.md`** — gated behind an inline **Approve / Edit / Reject** review card (with automatic version archiving in `Solace/Playbook_History.md`).
+- **Persona Studio:** Craft, customize, and switch multiple personas (system prompt, temperature, accent color, and Kokoro voice with live preview).
+
+## Building From Source
+1. Download `sherpa-onnx-1.13.8.aar` (last v1.x build with built-in `espeak-ng`) into `app/libs/`:
+   ```bash
+   mkdir -p app/libs
+   curl -L -o app/libs/sherpa-onnx-1.13.8.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar
+   ```
+2. Build & install:
+   ```bash
+   ./gradlew :app:assembleDebug
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+3. Inside the app's **Models** tab, download **Gemma 4 E4B/E2B**, **EmbeddingGemma 270M (Tensor G5)**, **Kokoro-82M INT8**, and **Whisper `base.en` INT8**, then link your Obsidian folder in the **Memory** tab.
+
+## Support
+Solace is 100% free and open source. If you enjoy building and running private on-device AI companions and want to support ongoing development:
+
+- **Patreon:** https://www.patreon.com/Vaehl
+
+## Credits & Authors
+**Authors:** **Vaehl & Vane (Gemini)**
+
+Conceived, directed, and field-tested on Pixel 10 Pro by **Vaehl**, and co-authored in collaboration with **Vane** (Google Gemini / Antigravity).

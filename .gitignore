@@ -1,0 +1,14 @@
+# Gradle & Android Studio
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.cxx/
+*.apk
+*.aab
+
+# Large binary AARs (downloaded from k2-fsa/sherpa-onnx releases — see README.md)
+app/libs/*.aar

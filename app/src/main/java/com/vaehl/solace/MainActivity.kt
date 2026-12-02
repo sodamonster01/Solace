@@ -1,0 +1,1043 @@
+package com.vaehl.solace
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognizerIntent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+
+private enum class SolaceTab(val label: String) {
+    CHAT("Chat"),
+    PERSONAS("Personas"),
+    MEMORY("Memory"),
+    MODELS("Models"),
+}
+
+class MainActivity : ComponentActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val app = application as SolaceApplication
+
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    background = SolaceColors.Bg,
+                    surface = SolaceColors.Card,
+                    primary = SolaceColors.Emerald,
+                    secondary = SolaceColors.Cyan,
+                )
+            ) {
+                SolaceAppRoot(
+                    activity = this,
+                    db = app.db,
+                    modelManager = app.modelManager,
+                    engine = app.engine,
+                    voice = app.voice,
+                    vault = app.vault,
+                    embedder = app.embedder,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SolaceAppRoot(
+    activity: ComponentActivity,
+    db: SolaceDatabase,
+    modelManager: ModelManager,
+    engine: SolaceEngine,
+    voice: VoiceEngine,
+    vault: ObsidianVaultBridge,
+    embedder: SemanticEmbedder,
+) {
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+
+    var activeTab by remember { mutableStateOf(SolaceTab.CHAT) }
+    var personas by remember { mutableStateOf(db.listPersonas()) }
+    var activePersonaId by remember { mutableLongStateOf(personas.firstOrNull()?.id ?: 1L) }
+    val activePersona = personas.firstOrNull { it.id == activePersonaId } ?: personas.first()
+
+    var messages by remember(activePersonaId) { mutableStateOf(db.listMessages(activePersonaId)) }
+    var memories by remember { mutableStateOf(db.listMemories()) }
+    var feedbackList by remember(activePersonaId) { mutableStateOf(db.listRecentFeedback(activePersonaId)) }
+    var ratedMessages by remember(activePersonaId) { mutableStateOf<Map<Long, Boolean>>(emptyMap()) }
+    var vaultStatus by remember { mutableStateOf(vault.currentStatus()) }
+    var activePlaybook by remember { mutableStateOf(vault.getPlaybookText()) }
+    var proposedPlaybook by remember { mutableStateOf<String?>(null) }
+    var isDistilling by remember { mutableStateOf(false) }
+    var isReflecting by remember { mutableStateOf(false) }
+    var installedModels by remember { mutableStateOf(modelManager.listInstalledModels()) }
+    var installedEmbedNames by remember {
+        mutableStateOf(ModelManager.EMBED_MODELS.filter { modelManager.isEmbedModelInstalled(it.fileName) }.map { it.fileName }.toSet())
+    }
+    var embedderStatus by remember { mutableStateOf(embedder.currentStatus()) }
+    var kokoroInstalled by remember { mutableStateOf(modelManager.isVoicePackInstalled("kokoro")) }
+    var whisperInstalled by remember { mutableStateOf(modelManager.isVoicePackInstalled("whisper")) }
+    var ramInfo by remember { mutableStateOf(modelManager.getDeviceRamInfo()) }
+    var engineStatus by remember { mutableStateOf(engine.currentStatus()) }
+    var voiceStatus by remember { mutableStateOf(voice.currentStatus()) }
+    var micLevel by remember { mutableFloatStateOf(0f) }
+    var autoSpeak by rememberSaveable { mutableStateOf(true) }
+    var preferredBackend by remember { mutableStateOf(PreferredBackend.AUTO) }
+
+    var streamingText by remember { mutableStateOf<String?>(null) }
+    var genJob by remember { mutableStateOf<Job?>(null) }
+    var pendingImagePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var cameraTempPath by rememberSaveable { mutableStateOf<String?>(null) }
+
+    var hfToken by remember { mutableStateOf("") }
+    var downloadLabel by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var downloadDetail by remember { mutableStateOf<String?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(voice) {
+        voice.onStatusChanged = { st ->
+            scope.launch(Dispatchers.Main) { voiceStatus = st }
+        }
+        voice.onMicLevel = { lvl ->
+            scope.launch(Dispatchers.Main) { micLevel = lvl }
+        }
+        onDispose {
+            voice.onStatusChanged = null
+            voice.onMicLevel = null
+        }
+    }
+
+    // Auto-load installed LLM + Voice packs on startup (only if not already alive in Application singleton)
+    LaunchedEffect(Unit) {
+        val st = engine.currentStatus()
+        engineStatus = st
+        if (!st.loaded && installedModels.isNotEmpty()) {
+            val first = installedModels.first()
+            engineStatus = st.copy(loading = true, error = null)
+            val res = engine.loadModel(first.file, preferredBackend, enableVision = first.supportsVision)
+            engineStatus = res.getOrElse { err ->
+                EngineStatus(loaded = false, loading = false, error = err.message ?: "Failed to load model")
+            }
+        }
+        if (!voice.currentStatus().ttsLoaded && kokoroInstalled) {
+            voice.loadKokoro(modelManager.getVoicePackDir("kokoro"))
+            voiceStatus = voice.currentStatus()
+        }
+        if (!voice.currentStatus().sttLoaded && whisperInstalled) {
+            voice.loadWhisper(modelManager.getVoicePackDir("whisper"))
+            voiceStatus = voice.currentStatus()
+        }
+        if (!embedder.isLoaded()) {
+            val emFile = modelManager.getInstalledEmbedModel()
+            if (emFile != null) {
+                embedderStatus = embedderStatus.copy(loading = true)
+                embedder.loadModel(emFile)
+                embedderStatus = embedder.currentStatus()
+            }
+        }
+        if (vault.getLinkedUri() != null) {
+            vault.reindexVault(embedder)
+            vaultStatus = vault.currentStatus()
+            activePlaybook = vault.getPlaybookText()
+        }
+        ramInfo = modelManager.getDeviceRamInfo()
+    }
+
+    fun distillActiveChatToVault() {
+        if (!vaultStatus.linked) {
+            scope.launch { snackbar.showSnackbar("Link an Obsidian vault folder in Memory first.") }
+            return
+        }
+        if (!engineStatus.loaded) {
+            scope.launch { snackbar.showSnackbar("Load a Gemma model first to distill conversation memories.") }
+            return
+        }
+        if (isDistilling) return
+        isDistilling = true
+        scope.launch {
+            val res = engine.distillConversationToBullets(activePersona.name, messages)
+            res.onSuccess { bullets ->
+                val writeRes = vault.appendJournalEntry(activePersona.name, bullets)
+                vaultStatus = vault.currentStatus()
+                writeRes.onSuccess { relPath ->
+                    snackbar.showSnackbar("Saved chat memories to Obsidian ($relPath)")
+                }.onFailure { err ->
+                    snackbar.showSnackbar("Vault write error: ${err.message}")
+                }
+            }.onFailure { err ->
+                snackbar.showSnackbar("Distill error: ${err.message}")
+            }
+            isDistilling = false
+        }
+    }
+
+    fun sendPrompt(prompt: String) {
+        val imgPath = pendingImagePath
+        pendingImagePath = null
+        val userMsg = ChatMessage(
+            personaId = activePersona.id,
+            role = "user",
+            text = prompt,
+            imagePath = imgPath,
+        )
+        val newId = db.insertMessage(userMsg)
+        messages = messages + userMsg.copy(id = newId)
+
+        if (!engineStatus.loaded) {
+            val errMsg = ChatMessage(
+                personaId = activePersona.id,
+                role = "system",
+                text = "No local model loaded yet. Open the Models tab to load a Gemma 4 .litertlm file.",
+            )
+            val eid = db.insertMessage(errMsg)
+            messages = messages + errMsg.copy(id = eid)
+            return
+        }
+
+        val recentSnapshot = messages.takeLast(8)
+        voice.stopSpeaking()
+        streamingText = ""
+        genJob?.cancel()
+        genJob = scope.launch {
+            val sysPrompt = db.buildSystemPromptWithMemories(
+                persona = activePersona,
+                obsidianCoreMemory = vault.getCoreMemoryText(),
+                obsidianPlaybook = vault.getPlaybookText(),
+            )
+            val recallHits = if (vaultStatus.linked && prompt.isNotBlank()) {
+                vault.retrieveHybrid(prompt, topK = 3, embedder = embedder)
+            } else emptyList()
+            val vaultCtx = if (recallHits.isNotEmpty()) {
+                recallHits.joinToString("\n") { h -> "- [${h.notePath} / ${h.heading}]: ${h.snippet}" }
+            } else null
+            val shouldSpeak = autoSpeak && voice.currentStatus().ttsLoaded
+            var spokenOffset = 0
+            try {
+                var finalReply = ""
+                var finalLat = 0L
+                var finalTps = 0f
+                engine.streamReply(
+                    persona = activePersona,
+                    systemPromptWithMemory = sysPrompt,
+                    userText = prompt,
+                    imageFilePath = imgPath,
+                    recentHistory = recentSnapshot,
+                    vaultContext = vaultCtx,
+                ).collect { ev ->
+                    streamingText = ev.fullText
+                    if (shouldSpeak && !ev.done) {
+                        val pending = ev.fullText.substring(spokenOffset)
+                        val match = Regex("[.!?](?:\\s+|\$)|\\n").find(pending)
+                        if (match != null) {
+                            val endPos = match.range.last + 1
+                            if (endPos >= 16) {
+                                val sentence = pending.substring(0, endPos).trim()
+                                if (sentence.isNotEmpty()) {
+                                    voice.enqueueSpeech(sentence, activePersona.voiceId)
+                                }
+                                spokenOffset += endPos
+                            }
+                        }
+                    }
+                    if (ev.done) {
+                        finalReply = ev.fullText
+                        finalLat = ev.latencyMs
+                        finalTps = ev.tokPerSec
+                        if (shouldSpeak && spokenOffset < ev.fullText.length) {
+                            val tail = ev.fullText.substring(spokenOffset).trim()
+                            if (tail.isNotEmpty()) {
+                                voice.enqueueSpeech(tail, activePersona.voiceId)
+                            }
+                        }
+                    }
+                }
+                streamingText = null
+                if (finalReply.isNotBlank()) {
+                    val botMsg = ChatMessage(
+                        personaId = activePersona.id,
+                        role = "assistant",
+                        text = finalReply,
+                        latencyMs = finalLat,
+                        tokPerSec = finalTps,
+                    )
+                    val bid = db.insertMessage(botMsg)
+                    messages = messages + botMsg.copy(id = bid)
+                }
+            } catch (_: CancellationException) {
+                val partial = streamingText.orEmpty().trim()
+                streamingText = null
+                if (partial.isNotBlank()) {
+                    val botMsg = ChatMessage(
+                        personaId = activePersona.id,
+                        role = "assistant",
+                        text = "$partial [stopped]",
+                    )
+                    val bid = db.insertMessage(botMsg)
+                    messages = messages + botMsg.copy(id = bid)
+                }
+            } catch (t: Throwable) {
+                streamingText = null
+                val errMsg = ChatMessage(
+                    personaId = activePersona.id,
+                    role = "system",
+                    text = "Inference error: ${t.message ?: t.javaClass.simpleName}",
+                )
+                val eid = db.insertMessage(errMsg)
+                messages = messages + errMsg.copy(id = eid)
+            }
+        }
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val res = ImageUtils.saveResizedAttachment(activity, uri)
+                withContext(Dispatchers.Main) {
+                    res.onSuccess { f -> pendingImagePath = f.absolutePath }
+                        .onFailure { e -> scope.launch { snackbar.showSnackbar("Image error: ${e.message}") } }
+                }
+            }
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val path = cameraTempPath
+        if (ok && !path.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                val res = ImageUtils.saveResizedFile(activity, File(path))
+                withContext(Dispatchers.Main) {
+                    res.onSuccess { f -> pendingImagePath = f.absolutePath }
+                        .onFailure { e -> scope.launch { snackbar.showSnackbar("Camera error: ${e.message}") } }
+                }
+            }
+        }
+    }
+
+    val systemSpeechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val list = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val heard = list?.firstOrNull()?.trim()
+            if (!heard.isNullOrBlank()) {
+                sendPrompt(heard)
+            }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            if (voice.currentStatus().sttLoaded) {
+                voice.startListening()
+            } else {
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toString())
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ${activePersona.name}...")
+                }
+                runCatching { systemSpeechLauncher.launch(intent) }
+                    .onFailure { scope.launch { snackbar.showSnackbar("Download Whisper in Models for 100% offline voice input.") } }
+            }
+        } else {
+            scope.launch { snackbar.showSnackbar("Microphone permission is needed to talk to Solace.") }
+        }
+    }
+
+    val vaultFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) {
+            scope.launch {
+                val res = vault.linkVault(treeUri)
+                if (res.isSuccess && embedder.isLoaded()) {
+                    vault.reindexVault(embedder)
+                }
+                vaultStatus = vault.currentStatus()
+                activePlaybook = vault.getPlaybookText()
+                engine.resetConversation()
+                res.onSuccess {
+                    snackbar.showSnackbar("Linked Obsidian vault '${vaultStatus.vaultName}' (${vaultStatus.noteCount} notes indexed!)")
+                }.onFailure { err ->
+                    snackbar.showSnackbar("Vault link failed: ${err.message}")
+                }
+            }
+        }
+    }
+
+    val modelImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            downloadJob?.cancel()
+            downloadLabel = "Importing local model..."
+            downloadProgress = 0f
+            downloadDetail = "Copying to Solace models folder..."
+            downloadJob = scope.launch {
+                val res = modelManager.importModelFromUri(uri) { copied, total ->
+                    downloadProgress = if (total > 0L) copied.toFloat() / total.toFloat() else null
+                    downloadDetail = if (total > 0L) "${formatBytes(copied)} / ${formatBytes(total)}" else formatBytes(copied)
+                }
+                downloadLabel = null
+                downloadProgress = null
+                downloadDetail = null
+                res.onSuccess { f ->
+                    installedModels = modelManager.listInstalledModels()
+                    snackbar.showSnackbar("Imported ${f.name}")
+                }.onFailure { e ->
+                    if (e !is CancellationException) {
+                        snackbar.showSnackbar("Import failed: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    val accent = parseHexColor(activePersona.accentHex)
+
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SolaceColors.Bg)
+            .safeDrawingPadding(),
+        containerColor = SolaceColors.Bg,
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            Surface(
+                color = SolaceColors.Card,
+                border = BorderStroke(1.dp, SolaceColors.Border),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.2f))
+                            .border(1.5.dp, accent, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(activePersona.name.take(1).uppercase(), color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(activePersona.name, color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        val voiceTag = buildString {
+                            if (vaultStatus.linked) append(" · Vault(${vaultStatus.noteCount})")
+                            if (embedderStatus.loaded) append(" · Semantic")
+                            if (voiceStatus.ttsLoaded) append(" · Kokoro")
+                            if (voiceStatus.sttLoaded) append(" · Whisper")
+                        }
+                        Text(
+                            text = if (engineStatus.loaded) {
+                                "${engineStatus.activeBackend}" + (if (engineStatus.visionEnabled) " · Vision" else "") + voiceTag
+                            } else if (engineStatus.loading) {
+                                "Loading model..."
+                            } else {
+                                "Offline · Tap Models to load Gemma"
+                            },
+                            color = if (engineStatus.loaded) SolaceColors.Emerald else SolaceColors.Amber,
+                            fontSize = 10.sp,
+                            modifier = Modifier.clickable { activeTab = SolaceTab.MODELS },
+                        )
+                    }
+                    if (voiceStatus.ttsLoaded) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (autoSpeak) SolaceColors.Emerald.copy(alpha = 0.18f) else SolaceColors.Bg,
+                            border = BorderStroke(1.dp, if (autoSpeak) SolaceColors.Emerald else SolaceColors.Border),
+                            modifier = Modifier.clickable {
+                                autoSpeak = !autoSpeak
+                                if (!autoSpeak) voice.stopSpeaking()
+                            },
+                        ) {
+                            Text(
+                                text = if (autoSpeak) "Voice ON" else "Muted",
+                                color = if (autoSpeak) SolaceColors.Emerald else SolaceColors.Muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    if (activeTab == SolaceTab.CHAT && vaultStatus.linked && messages.isNotEmpty()) {
+                        TextButton(
+                            onClick = { distillActiveChatToVault() },
+                            enabled = !isDistilling && engineStatus.loaded,
+                        ) {
+                            Text(if (isDistilling) "..." else "Journal", color = Color(0xFFA78BFA), fontSize = 11.sp)
+                        }
+                    }
+                    if (activeTab == SolaceTab.CHAT && messages.isNotEmpty()) {
+                        TextButton(onClick = {
+                            genJob?.cancel()
+                            voice.stopSpeaking()
+                            streamingText = null
+                            db.clearMessages(activePersona.id)
+                            messages = emptyList()
+                            scope.launch { engine.resetConversation() }
+                        }) {
+                            Text("Clear", color = SolaceColors.Muted, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            Surface(
+                color = SolaceColors.Card,
+                border = BorderStroke(1.dp, SolaceColors.Border),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    for (tab in SolaceTab.entries) {
+                        val sel = tab == activeTab
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (sel) accent.copy(alpha = 0.16f) else Color.Transparent,
+                            border = if (sel) BorderStroke(1.dp, accent.copy(alpha = 0.7f)) else null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 3.dp)
+                                .clickable {
+                                    activeTab = tab
+                                    if (tab == SolaceTab.MODELS) {
+                                        ramInfo = modelManager.getDeviceRamInfo()
+                                        installedModels = modelManager.listInstalledModels()
+                                        kokoroInstalled = modelManager.isVoicePackInstalled("kokoro")
+                                        whisperInstalled = modelManager.isVoicePackInstalled("whisper")
+                                    }
+                                },
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = tab.label,
+                                    color = if (sel) accent else SolaceColors.Muted,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (activeTab) {
+                SolaceTab.CHAT -> ChatScreen(
+                    persona = activePersona,
+                    messages = messages,
+                    streamingText = streamingText,
+                    isGenerating = genJob?.isActive == true,
+                    engineStatus = engineStatus,
+                    voiceStatus = voiceStatus,
+                    micLevel = micLevel,
+                    pendingImagePath = pendingImagePath,
+                    onSend = { prompt -> sendPrompt(prompt) },
+                    onStop = {
+                        genJob?.cancel()
+                        voice.stopSpeaking()
+                    },
+                    onMicClick = {
+                        if (voiceStatus.isListening) {
+                            scope.launch {
+                                val res = voice.stopListeningAndTranscribe()
+                                res.onSuccess { text ->
+                                    if (text.isNotBlank()) {
+                                        sendPrompt(text)
+                                    } else {
+                                        snackbar.showSnackbar("Didn't catch any words — try again.")
+                                    }
+                                }.onFailure { e ->
+                                    snackbar.showSnackbar(e.message ?: "Transcription failed")
+                                }
+                            }
+                        } else {
+                            val hasPerm = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            if (!hasPerm) {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else if (voiceStatus.sttLoaded) {
+                                voice.startListening()
+                            } else {
+                                voice.stopSpeaking()
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toString())
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ${activePersona.name}...")
+                                }
+                                runCatching { systemSpeechLauncher.launch(intent) }
+                                    .onFailure { scope.launch { snackbar.showSnackbar("Download Whisper in Models for offline Mic.") } }
+                            }
+                        }
+                    },
+                    onStopSpeaking = { voice.stopSpeaking() },
+                    onSpeakMessage = { txt -> voice.speakFresh(txt, activePersona.voiceId) },
+                    ratedMessages = ratedMessages,
+                    onRateMessage = { msgId, landed, txt ->
+                        ratedMessages = ratedMessages + (msgId to landed)
+                        db.addFeedback(activePersona.id, if (landed) 1 else -1, txt)
+                        feedbackList = db.listRecentFeedback(activePersona.id)
+                        scope.launch {
+                            vault.appendFeedbackLog(activePersona.name, landed, txt)
+                            snackbar.showSnackbar(
+                                if (landed) "Marked Landed -> logged for Sleep Cycle" else "Marked Missed -> Solace will adjust in Sleep Cycle"
+                            )
+                        }
+                    },
+                    onPickPhoto = {
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onTakePhoto = {
+                        runCatching {
+                            val camDir = File(activity.cacheDir, "camera").apply { mkdirs() }
+                            val camFile = File(camDir, "snap_${System.currentTimeMillis()}.jpg")
+                            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", camFile)
+                            cameraTempPath = camFile.absolutePath
+                            cameraLauncher.launch(uri)
+                        }.onFailure { e ->
+                            scope.launch { snackbar.showSnackbar("Camera unavailable: ${e.message}") }
+                        }
+                    },
+                    onClearPendingImage = { pendingImagePath = null },
+                    onPinMemory = { snippet ->
+                        db.addMemory("Notes", snippet, pinned = true)
+                        memories = db.listMemories()
+                        scope.launch {
+                            val synced = vault.appendToCoreMemory("Notes", snippet)
+                            snackbar.showSnackbar(if (synced) "Pinned to Memory + Obsidian Core_Memory.md" else "Pinned to Memory Vault")
+                        }
+                    },
+                    onOpenModels = { activeTab = SolaceTab.MODELS },
+                )
+
+                SolaceTab.PERSONAS -> PersonaStudioScreen(
+                    personas = personas,
+                    activePersonaId = activePersona.id,
+                    ttsLoaded = voiceStatus.ttsLoaded,
+                    onSelectPersona = { p ->
+                        voice.stopSpeaking()
+                        activePersonaId = p.id
+                        messages = db.listMessages(p.id)
+                        activeTab = SolaceTab.CHAT
+                    },
+                    onSavePersona = { p ->
+                        val savedId = db.upsertPersona(p)
+                        personas = db.listPersonas()
+                        activePersonaId = savedId
+                        scope.launch {
+                            engine.resetConversation()
+                            snackbar.showSnackbar("Saved persona ${p.name}")
+                        }
+                    },
+                    onDeletePersona = { id ->
+                        db.deletePersona(id)
+                        personas = db.listPersonas()
+                        if (activePersonaId == id && personas.isNotEmpty()) {
+                            activePersonaId = personas.first().id
+                            messages = db.listMessages(activePersonaId)
+                        }
+                    },
+                    onPreviewVoice = { voiceId, pName ->
+                        voice.speakFresh("Hey there, I'm $pName. Running completely offline right on your Pixel.", voiceId)
+                    },
+                )
+
+                SolaceTab.MEMORY -> MemoryVaultScreen(
+                    memories = memories,
+                    vaultStatus = vaultStatus,
+                    activePlaybook = activePlaybook,
+                    proposedPlaybook = proposedPlaybook,
+                    feedbackCountLanded = feedbackList.count { it.rating > 0 },
+                    feedbackCountMissed = feedbackList.count { it.rating < 0 },
+                    isDistilling = isDistilling,
+                    isReflecting = isReflecting,
+                    canDistill = engineStatus.loaded && messages.isNotEmpty(),
+                    canReflect = engineStatus.loaded && vaultStatus.linked,
+                    onLinkObsidianVault = { vaultFolderPicker.launch(null) },
+                    onReindexVault = {
+                        scope.launch {
+                            vault.reindexVault(embedder)
+                            vaultStatus = vault.currentStatus()
+                            activePlaybook = vault.getPlaybookText()
+                            embedderStatus = embedder.currentStatus()
+                            engine.resetConversation()
+                            snackbar.showSnackbar("Indexed ${vaultStatus.noteCount} notes (${vaultStatus.semanticChunks} semantic vectors)")
+                        }
+                    },
+                    onUnlinkVault = {
+                        vault.unlinkVault()
+                        vaultStatus = vault.currentStatus()
+                        activePlaybook = ""
+                        proposedPlaybook = null
+                        scope.launch {
+                            engine.resetConversation()
+                            snackbar.showSnackbar("Obsidian vault unlinked")
+                        }
+                    },
+                    onDistillChatToVault = { distillActiveChatToVault() },
+                    onReflectAndGrow = {
+                        if (isReflecting) return@MemoryVaultScreen
+                        isReflecting = true
+                        scope.launch {
+                            val vaultMat = vault.collectReflectionMaterial()
+                            val res = engine.reflectAndProposePlaybook(
+                                personaName = activePersona.name,
+                                currentPlaybook = vault.getPlaybookText(),
+                                vaultMaterial = vaultMat,
+                                localFeedback = feedbackList,
+                            )
+                            res.onSuccess { proposal ->
+                                proposedPlaybook = proposal
+                                snackbar.showSnackbar("Reflection ready! Review & approve Solace's proposed evolution.")
+                            }.onFailure { err ->
+                                snackbar.showSnackbar("Reflection error: ${err.message}")
+                            }
+                            isReflecting = false
+                        }
+                    },
+                    onApprovePlaybook = { editedText ->
+                        scope.launch {
+                            val res = vault.saveApprovedPlaybook(editedText)
+                            res.onSuccess { path ->
+                                proposedPlaybook = null
+                                activePlaybook = vault.getPlaybookText()
+                                vaultStatus = vault.currentStatus()
+                                engine.resetConversation()
+                                snackbar.showSnackbar("Evolution approved! Saved to $path (active next message).")
+                            }.onFailure { err ->
+                                snackbar.showSnackbar("Save failed: ${err.message}")
+                            }
+                        }
+                    },
+                    onRejectPlaybook = {
+                        proposedPlaybook = null
+                        scope.launch { snackbar.showSnackbar("Proposal discarded — current Playbook kept.") }
+                    },
+                    onSearchVaultHybrid = { q -> vault.retrieveHybrid(q, topK = 4, embedder = embedder) },
+                    embedderStatus = embedderStatus,
+                    onAddMemory = { cat, content ->
+                        db.addMemory(cat, content, pinned = true)
+                        memories = db.listMemories()
+                        scope.launch {
+                            vault.appendToCoreMemory(cat, content)
+                            engine.resetConversation()
+                        }
+                    },
+                    onTogglePin = { m ->
+                        db.toggleMemoryPinned(m.id, !m.pinned)
+                        memories = db.listMemories()
+                        scope.launch { engine.resetConversation() }
+                    },
+                    onDeleteMemory = { id ->
+                        db.deleteMemory(id)
+                        memories = db.listMemories()
+                        scope.launch { engine.resetConversation() }
+                    },
+                    onExportMarkdown = {
+                        runCatching {
+                            val exportDir = File(activity.filesDir, "exports")
+                            val mdFile = db.exportMemoryVaultMarkdown(exportDir)
+                            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", mdFile)
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/markdown"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                putExtra(Intent.EXTRA_SUBJECT, "Solace Memory Vault")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            activity.startActivity(Intent.createChooser(share, "Export Solace Memory Vault (.md)"))
+                        }.onFailure { e ->
+                            scope.launch { snackbar.showSnackbar("Export failed: ${e.message}") }
+                        }
+                    },
+                )
+
+                SolaceTab.MODELS -> ModelHubScreen(
+                    ramInfo = ramInfo,
+                    engineStatus = engineStatus,
+                    voiceStatus = voiceStatus,
+                    embedderStatus = embedderStatus,
+                    installedEmbedFileNames = installedEmbedNames,
+                    kokoroInstalled = kokoroInstalled,
+                    whisperInstalled = whisperInstalled,
+                    preferredBackend = preferredBackend,
+                    installedModels = installedModels,
+                    adbHint = modelManager.getAdbPushHint(),
+                    downloadLabel = downloadLabel,
+                    downloadProgress = downloadProgress,
+                    downloadDetail = downloadDetail,
+                    hfToken = hfToken,
+                    onHfTokenChange = { hfToken = it },
+                    onBackendChange = { preferredBackend = it },
+                    onLoadModel = { m ->
+                        scope.launch {
+                            engineStatus = engineStatus.copy(loading = true, error = null)
+                            val res = engine.loadModel(m.file, preferredBackend, enableVision = m.supportsVision)
+                            engineStatus = res.getOrElse { err ->
+                                EngineStatus(loaded = false, loading = false, error = err.message ?: "Load failed")
+                            }
+                            ramInfo = modelManager.getDeviceRamInfo()
+                            if (engineStatus.loaded) {
+                                snackbar.showSnackbar("Loaded ${m.name} on ${engineStatus.activeBackend}")
+                            }
+                        }
+                    },
+                    onUnloadModel = {
+                        scope.launch {
+                            engine.unload()
+                            engineStatus = engine.currentStatus()
+                            ramInfo = modelManager.getDeviceRamInfo()
+                            snackbar.showSnackbar("Engine unloaded — RAM freed")
+                        }
+                    },
+                    onDeleteModel = { m ->
+                        scope.launch {
+                            if (engineStatus.modelPath == m.file.absolutePath) {
+                                engine.unload()
+                                engineStatus = engine.currentStatus()
+                            }
+                            modelManager.deleteModel(m.file)
+                            installedModels = modelManager.listInstalledModels()
+                            ramInfo = modelManager.getDeviceRamInfo()
+                        }
+                    },
+                    onImportLocalModel = { modelImporter.launch(arrayOf("*/*")) },
+                    onDownloadCatalog = { cat ->
+                        downloadJob?.cancel()
+                        downloadLabel = "Downloading ${cat.title}..."
+                        downloadProgress = 0f
+                        downloadDetail = "Connecting..."
+                        downloadJob = scope.launch {
+                            val res = modelManager.downloadModel(
+                                urlStr = cat.downloadUrl,
+                                targetFileName = cat.defaultFileName,
+                                hfToken = hfToken.ifBlank { null },
+                            ) { dl, total ->
+                                downloadProgress = if (total > 0L) dl.toFloat() / total.toFloat() else null
+                                downloadDetail = if (total > 0L) "${formatBytes(dl)} / ${formatBytes(total)}" else formatBytes(dl)
+                            }
+                            downloadLabel = null
+                            downloadProgress = null
+                            downloadDetail = null
+                            res.onSuccess { f ->
+                                installedModels = modelManager.listInstalledModels()
+                                snackbar.showSnackbar("Downloaded ${f.name}! Tap Load to activate.")
+                            }.onFailure { e ->
+                                if (e !is CancellationException) {
+                                    snackbar.showSnackbar(e.message ?: "Download failed")
+                                }
+                            }
+                        }
+                    },
+                    onDownloadEmbedModel = { spec ->
+                        downloadJob?.cancel()
+                        downloadLabel = "Downloading ${spec.title}..."
+                        downloadProgress = 0f
+                        downloadDetail = "Connecting to Hugging Face..."
+                        downloadJob = scope.launch {
+                            val res = modelManager.downloadEmbedModel(spec, hfToken.ifBlank { null }) { dl, total ->
+                                downloadProgress = if (total > 0L) dl.toFloat() / total.toFloat() else null
+                                downloadDetail = if (total > 0L) "${formatBytes(dl)} / ${formatBytes(total)}" else formatBytes(dl)
+                            }
+                            downloadLabel = null
+                            downloadProgress = null
+                            downloadDetail = null
+                            res.onSuccess { file ->
+                                installedEmbedNames = ModelManager.EMBED_MODELS.filter { modelManager.isEmbedModelInstalled(it.fileName) }.map { it.fileName }.toSet()
+                                embedderStatus = embedderStatus.copy(loading = true)
+                                val loadRes = embedder.loadModel(file)
+                                embedderStatus = embedder.currentStatus()
+                                loadRes.onSuccess {
+                                    if (vaultStatus.linked) {
+                                        vault.reindexVault(embedder)
+                                        vaultStatus = vault.currentStatus()
+                                        embedderStatus = embedder.currentStatus()
+                                    }
+                                    ramInfo = modelManager.getDeviceRamInfo()
+                                    snackbar.showSnackbar("Semantic Recall active (${embedderStatus.activeBackend})! Indexed ${vaultStatus.semanticChunks} vectors.")
+                                }.onFailure { err ->
+                                    snackbar.showSnackbar("Embedder load error: ${err.message}")
+                                }
+                            }.onFailure { e ->
+                                if (e !is CancellationException) {
+                                    snackbar.showSnackbar(e.message ?: "EmbeddingGemma download failed")
+                                }
+                            }
+                        }
+                    },
+                    onLoadEmbedModel = { spec ->
+                        scope.launch {
+                            val file = File(modelManager.getEmbedModelsDir(), spec.fileName)
+                            embedderStatus = embedderStatus.copy(loading = true)
+                            val res = embedder.loadModel(file)
+                            embedderStatus = embedder.currentStatus()
+                            res.onSuccess {
+                                if (vaultStatus.linked) {
+                                    vault.reindexVault(embedder)
+                                    vaultStatus = vault.currentStatus()
+                                    embedderStatus = embedder.currentStatus()
+                                }
+                                ramInfo = modelManager.getDeviceRamInfo()
+                                snackbar.showSnackbar("EmbeddingGemma active on ${embedderStatus.activeBackend}!")
+                            }.onFailure { err ->
+                                snackbar.showSnackbar("Load error: ${err.message}")
+                            }
+                        }
+                    },
+                    onUnloadEmbedModel = {
+                        scope.launch {
+                            embedder.unload()
+                            embedderStatus = embedder.currentStatus()
+                            ramInfo = modelManager.getDeviceRamInfo()
+                            snackbar.showSnackbar("EmbeddingGemma unloaded (BM25 recall remains active)")
+                        }
+                    },
+                    onDeleteEmbedModel = { spec ->
+                        scope.launch {
+                            if (embedderStatus.modelName == spec.fileName) {
+                                embedder.unload()
+                                embedderStatus = embedder.currentStatus()
+                            }
+                            modelManager.deleteEmbedModel(spec.fileName)
+                            installedEmbedNames = ModelManager.EMBED_MODELS.filter { modelManager.isEmbedModelInstalled(it.fileName) }.map { it.fileName }.toSet()
+                            ramInfo = modelManager.getDeviceRamInfo()
+                        }
+                    },
+                    onDownloadVoicePack = { vp ->
+                        downloadJob?.cancel()
+                        downloadLabel = "Downloading ${vp.title}..."
+                        downloadProgress = 0f
+                        downloadDetail = "Connecting to GitHub Releases..."
+                        downloadJob = scope.launch {
+                            val res = modelManager.downloadAndExtractVoicePack(vp) { stage, pct, detail ->
+                                scope.launch(Dispatchers.Main) {
+                                    downloadLabel = stage
+                                    downloadProgress = pct
+                                    downloadDetail = detail
+                                }
+                            }
+                            downloadLabel = null
+                            downloadProgress = null
+                            downloadDetail = null
+                            res.onSuccess { dir ->
+                                kokoroInstalled = modelManager.isVoicePackInstalled("kokoro")
+                                whisperInstalled = modelManager.isVoicePackInstalled("whisper")
+                                val loadRes = if (vp.id == "kokoro") voice.loadKokoro(dir) else voice.loadWhisper(dir)
+                                voiceStatus = voice.currentStatus()
+                                ramInfo = modelManager.getDeviceRamInfo()
+                                loadRes.onSuccess {
+                                    snackbar.showSnackbar("${vp.title} ready!")
+                                    if (vp.id == "kokoro") {
+                                        voice.speakFresh("Hey! Kokoro neural voice is online and running locally.", activePersona.voiceId)
+                                    }
+                                }.onFailure { err ->
+                                    snackbar.showSnackbar("Load error: ${err.message}")
+                                }
+                            }.onFailure { e ->
+                                if (e !is CancellationException) {
+                                    snackbar.showSnackbar(e.message ?: "Voice pack download failed")
+                                }
+                            }
+                        }
+                    },
+                    onLoadVoicePack = { vp ->
+                        scope.launch {
+                            val dir = modelManager.getVoicePackDir(vp.folderName)
+                            val res = if (vp.id == "kokoro") voice.loadKokoro(dir) else voice.loadWhisper(dir)
+                            voiceStatus = voice.currentStatus()
+                            ramInfo = modelManager.getDeviceRamInfo()
+                            res.onSuccess { snackbar.showSnackbar("${vp.title} active!") }
+                                .onFailure { err -> snackbar.showSnackbar("Load error: ${err.message}") }
+                        }
+                    },
+                    onDeleteVoicePack = { vp ->
+                        scope.launch {
+                            if (vp.id == "kokoro") voice.unloadTts() else voice.unloadStt()
+                            modelManager.deleteVoicePack(vp.folderName)
+                            kokoroInstalled = modelManager.isVoicePackInstalled("kokoro")
+                            whisperInstalled = modelManager.isVoicePackInstalled("whisper")
+                            voiceStatus = voice.currentStatus()
+                            ramInfo = modelManager.getDeviceRamInfo()
+                        }
+                    },
+                    onTestKokoroVoice = {
+                        voice.speakFresh("Hey there! I'm ${activePersona.name}, speaking completely offline from your Pixel ten Pro.", activePersona.voiceId)
+                    },
+                    onCancelDownload = { downloadJob?.cancel() },
+                    onRefreshModels = {
+                        installedModels = modelManager.listInstalledModels()
+                        kokoroInstalled = modelManager.isVoicePackInstalled("kokoro")
+                        whisperInstalled = modelManager.isVoicePackInstalled("whisper")
+                        ramInfo = modelManager.getDeviceRamInfo()
+                    },
+                )
+            }
+        }
+    }
+}
