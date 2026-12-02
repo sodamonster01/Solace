@@ -35,6 +35,7 @@ data class ChatMessage(
     val role: String, // "user" | "assistant" | "system"
     val text: String,
     val imagePath: String? = null,
+    val sources: String? = null, // pipe-separated attribution tags, e.g. "Vault: Journal|Wiki: Stoicism|Web: 4 sources"
     val latencyMs: Long = 0L,
     val tokPerSec: Float = 0f,
     val createdAt: Long = System.currentTimeMillis(),
@@ -49,11 +50,23 @@ data class FeedbackEntry(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+data class StudioWork(
+    val id: Long = 0L,
+    val personaId: Long,
+    val kind: String, // "svg" | "paint"
+    val title: String,
+    val artistNote: String,
+    val svgMarkup: String? = null,
+    val imagePath: String? = null,
+    val triggerSource: String = "blank_canvas", // "daydream" | "charging_paint" | "blank_canvas"
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
 class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
     companion object {
         private const val DB_NAME = "solace_vault.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 4
 
         val MEMORY_CATEGORIES = listOf("About Solace", "Inside Jokes", "Preferences", "Projects", "People", "Notes")
         val ACCENT_SWATCHES = listOf("#34D399", "#38BDF8", "#F472B6", "#F59E0B", "#A78BFA", "#F87171")
@@ -94,6 +107,7 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 role TEXT NOT NULL,
                 text TEXT NOT NULL,
                 image_path TEXT,
+                sources TEXT,
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 tok_per_sec REAL NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
@@ -102,6 +116,7 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         )
         db.execSQL("CREATE INDEX idx_messages_persona ON messages(persona_id, created_at)")
         createFeedbackTable(db)
+        createStudioTable(db)
         seedStarterPersonas(db)
     }
 
@@ -120,9 +135,34 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         )
     }
 
+    private fun createStudioTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS studio_works (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist_note TEXT NOT NULL,
+                svg_markup TEXT,
+                image_path TEXT,
+                trigger_source TEXT NOT NULL DEFAULT 'blank_canvas',
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_studio_persona ON studio_works(persona_id, created_at DESC)")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createFeedbackTable(db)
+        }
+        if (oldVersion < 3) {
+            createStudioTable(db)
+        }
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN sources TEXT") }
         }
     }
 
@@ -271,7 +311,7 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         val out = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
             """
-            SELECT id, persona_id, role, text, image_path, latency_ms, tok_per_sec, created_at
+            SELECT id, persona_id, role, text, image_path, sources, latency_ms, tok_per_sec, created_at
             FROM (
                 SELECT * FROM messages WHERE persona_id = ? ORDER BY created_at DESC LIMIT ?
             ) ORDER BY created_at ASC
@@ -286,9 +326,10 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                         role = c.getString(2),
                         text = c.getString(3),
                         imagePath = if (c.isNull(4)) null else c.getString(4),
-                        latencyMs = c.getLong(5),
-                        tokPerSec = c.getFloat(6),
-                        createdAt = c.getLong(7),
+                        sources = if (c.isNull(5)) null else c.getString(5),
+                        latencyMs = c.getLong(6),
+                        tokPerSec = c.getFloat(7),
+                        createdAt = c.getLong(8),
                     )
                 )
             }
@@ -302,6 +343,7 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("role", msg.role)
             put("text", msg.text)
             put("image_path", msg.imagePath)
+            put("sources", msg.sources)
             put("latency_ms", msg.latencyMs)
             put("tok_per_sec", msg.tokPerSec)
             put("created_at", msg.createdAt)
@@ -345,6 +387,53 @@ class SolaceDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             }
         }
         return out
+    }
+
+    // ---- AUTONOMOUS STUDIO WORKS ----
+    fun listStudioWorks(personaId: Long, limit: Int = 60): List<StudioWork> {
+        val out = mutableListOf<StudioWork>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, persona_id, kind, title, artist_note, svg_markup, image_path, trigger_source, created_at
+            FROM studio_works WHERE persona_id = ? ORDER BY created_at DESC LIMIT ?
+            """.trimIndent(),
+            arrayOf(personaId.toString(), limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    StudioWork(
+                        id = c.getLong(0),
+                        personaId = c.getLong(1),
+                        kind = c.getString(2),
+                        title = c.getString(3),
+                        artistNote = c.getString(4),
+                        svgMarkup = if (c.isNull(5)) null else c.getString(5),
+                        imagePath = if (c.isNull(6)) null else c.getString(6),
+                        triggerSource = c.getString(7),
+                        createdAt = c.getLong(8),
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun insertStudioWork(work: StudioWork): Long {
+        val cv = ContentValues().apply {
+            put("persona_id", work.personaId)
+            put("kind", work.kind)
+            put("title", work.title.trim().take(80))
+            put("artist_note", work.artistNote.trim().take(360))
+            put("svg_markup", work.svgMarkup)
+            put("image_path", work.imagePath)
+            put("trigger_source", work.triggerSource)
+            put("created_at", work.createdAt)
+        }
+        return writableDatabase.insert("studio_works", null, cv)
+    }
+
+    fun deleteStudioWork(id: Long) {
+        writableDatabase.delete("studio_works", "id = ?", arrayOf(id.toString()))
     }
 
     // ---- CONTEXT BUILDER & OBSIDIAN MARKDOWN EXPORT ----

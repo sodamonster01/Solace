@@ -19,6 +19,11 @@ Zero cloud subscriptions, zero black-box server memory, zero telemetry — runs 
 - **World Brain (Offline Knowledge Packs + One-Shot Live `Web`):**
   - **Offline SQLite FTS5 Knowledge Packs (`0 MB` extra RAM, `< 5 ms` search):** Drop compact `.db` packs into `files/knowledge/` (or build custom packs with `tools/build_knowledge_pack.py`) for instant offline BM25 + EmbeddingGemma re-ranked recall across Philosophy, Psychology, Geopolitics, Documentaries, Gaming, and Dev/AI.
   - **One-Shot `Web` Toggle:** Air-gapped by default; tap **`Web`** for a single turn to ground answers in live **Google News RSS + Wikipedia API + Hacker News** with today's real date, then automatically snap back to offline mode.
+- **Autonomous `Studio` Tab (Promptless Creativity):**
+  - A dedicated gallery wall where Solace chooses her own subject, title, and artist's note from her recent memories and time of day — **SVG daydreams** happen autonomously whenever idle (or via 1-tap **`Hand Her Paper`**), while **SD-Turbo paintings** detect your live charging status and prompt when plugged in.
+  - Tap **`Ask Solace`** on any Studio piece to send it straight into Chat Vision so she can inspect and discuss her own art.
+- **Polish & Provenance:**
+  - Rich Compose Markdown rendering, persisted **Source Attribution Chips** (`Vault` / `Wiki` / `Web`) on every reply bubble, **Journal-Before-Clear** safety dialog, Voice defaulting to muted on startup, and adaptive launcher icons built from Solace's own unprompted self-portrait.
 - **Recursive Growth ("Sleep Cycle"):**
   - Mark any reply **`Landed`** or **`Missed`** (`Solace/Feedback_Log.md`).
   - Run **`Reflect & Grow`** so Solace critiques her own recent journals & feedback and proposes an upgraded **`Solace/Playbook.md`** — gated behind an inline **Approve / Edit / Reject** review card (with automatic version archiving in `Solace/Playbook_History.md`).

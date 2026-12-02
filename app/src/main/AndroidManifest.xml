@@ -9,10 +9,10 @@
     <application
         android:name=".SolaceApplication"
         android:allowBackup="false"
-        android:icon="@drawable/ic_solace_launcher"
+        android:icon="@mipmap/ic_launcher"
         android:label="Solace"
         android:largeHeap="true"
-        android:roundIcon="@drawable/ic_solace_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.Solace">
 
         <activity

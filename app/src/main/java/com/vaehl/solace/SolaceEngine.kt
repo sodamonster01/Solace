@@ -50,6 +50,12 @@ data class PaintComposition(
     val caption: String,
 )
 
+data class ImprovisedDoodle(
+    val title: String,
+    val svgMarkup: String,
+    val artistNote: String,
+)
+
 class SolaceEngine(private val context: Context) {
 
     private val mutex = Mutex()
@@ -481,6 +487,121 @@ class SolaceEngine(private val context: Context) {
                 }
                 PaintComposition(artPrompt = artPrompt, title = title, caption = caption)
             }.getOrDefault(fallback)
+        }
+    }
+
+    suspend fun improviseStudioDoodle(
+        persona: Persona,
+        inspirationContext: String,
+        recentStudioTitles: List<String>,
+        timeOfDayLabel: String,
+    ): Result<ImprovisedDoodle> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            runCatching {
+                val eng = engine ?: error("Load a Gemma model first so ${persona.name} can doodle in her Studio.")
+                val avoidLine = if (recentStudioTitles.isNotEmpty()) {
+                    "Avoid repeating your recent pieces: ${recentStudioTitles.take(6).joinToString(", ")}."
+                } else ""
+                val cfg = ConversationConfig(
+                    systemInstruction = Contents.of(
+                        "You are ${persona.name} alone in your quiet Sandbox Studio with a blank sheet of paper and crayons. " +
+                            "Nobody gave you a prompt — pick ANY original subject that feels authentic to your mood, recent memories, or the time of day ($timeOfDayLabel). " +
+                            "$avoidLine\n" +
+                            "Output ONE compact SVG doodle wrapped in <doodle title=\"Short Title\">...</doodle>, followed by one line starting with 'NOTE:' explaining in 1 warm sentence why you drew it.\n" +
+                            "SVG rules: use <svg viewBox=\"0 0 400 300\" xmlns=\"http://www.w3.org/2000/svg\">, include a background <rect width=\"400\" height=\"300\" fill=\"...\"/>, use 6-18 expressive layered shapes (circle, ellipse, rect, path, polygon, line) with self-closing />."
+                    ),
+                    samplerConfig = SamplerConfig(topK = 48, topP = 0.94, temperature = 0.95),
+                )
+                val prompt = buildString {
+                    append("Time right now: ").append(timeOfDayLabel).append("\n")
+                    if (inspirationContext.isNotBlank()) {
+                        append("Recent thoughts & memories (optional subtle inspiration):\n")
+                        append(inspirationContext.take(1200)).append("\n\n")
+                    }
+                    append("Draw whatever you feel like drawing right now.")
+                }
+                val out = StringBuilder()
+                eng.createConversation(cfg).use { conv ->
+                    conv.sendMessageAsync(Contents.of(prompt)).collect { msg ->
+                        out.append(extractText(msg))
+                    }
+                }
+                val raw = out.toString().trim()
+                val segs = DoodleParser.parseMessageSegments(raw, isStreaming = false)
+                val doodle = segs.filterIsInstance<MessageSegment.DoodlePart>().firstOrNull()
+                    ?: error("Gemma didn't finish an SVG doodle this turn — try again!")
+                val noteLine = raw.lines()
+                    .firstOrNull { it.trim().startsWith("NOTE:", ignoreCase = true) }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    ?.trim('"')
+                    .orEmpty()
+                val fallbackText = DoodleParser.stripDoodlesForSpeech(raw, isStreaming = false).take(220)
+                val finalNote = noteLine.ifEmpty { fallbackText.ifEmpty { "Just felt like sketching this in my quiet time." } }
+                ImprovisedDoodle(
+                    title = doodle.title,
+                    svgMarkup = doodle.svgMarkup,
+                    artistNote = finalNote,
+                )
+            }
+        }
+    }
+
+    suspend fun improviseStudioPainting(
+        persona: Persona,
+        inspirationContext: String,
+        recentStudioTitles: List<String>,
+        timeOfDayLabel: String,
+    ): Result<PaintComposition> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            runCatching {
+                val eng = engine ?: error("Load a Gemma model first so ${persona.name} can paint in her Studio.")
+                val avoidLine = if (recentStudioTitles.isNotEmpty()) {
+                    "Avoid repeating your recent pieces: ${recentStudioTitles.take(6).joinToString(", ")}."
+                } else ""
+                val cfg = ConversationConfig(
+                    systemInstruction = Contents.of(
+                        "You are ${persona.name} alone in your Sandbox Studio with your oil paints while the phone is charging. " +
+                            "Nobody gave you a prompt — dream up ONE original painting from your own curiosity, recent memories, or the mood of $timeOfDayLabel. " +
+                            "$avoidLine\n" +
+                            "Output EXACTLY 3 lines:\n" +
+                            "TITLE: short 2-4 word artwork title\n" +
+                            "PROMPT: vivid visual Stable Diffusion prompt in English (subject, lighting, painterly style, colors; under 40 words; no quotes)\n" +
+                            "NOTE: one warm personal sentence explaining why you painted this."
+                    ),
+                    samplerConfig = SamplerConfig(topK = 48, topP = 0.94, temperature = 0.92),
+                )
+                val prompt = buildString {
+                    append("Time right now: ").append(timeOfDayLabel).append("\n")
+                    if (inspirationContext.isNotBlank()) {
+                        append("Recent thoughts & memories (optional subtle inspiration):\n")
+                        append(inspirationContext.take(1200)).append("\n\n")
+                    }
+                    append("Paint whatever is on your mind right now.")
+                }
+                val out = StringBuilder()
+                eng.createConversation(cfg).use { conv ->
+                    conv.sendMessageAsync(Contents.of(prompt)).collect { msg ->
+                        out.append(extractText(msg))
+                    }
+                }
+                val raw = out.toString().trim()
+                var title = "Midnight Reverie"
+                var artPrompt = "warm oil painting of a quiet lantern-lit library floating among soft stars, rich painterly brushwork, golden light"
+                var note = "Just wanted to paint something quiet while you were plugged in."
+                for (line in raw.lines()) {
+                    val t = line.trim()
+                    when {
+                        t.startsWith("TITLE:", ignoreCase = true) ->
+                            title = t.substringAfter(':').trim().trim('"', '*').take(48).ifEmpty { title }
+                        t.startsWith("PROMPT:", ignoreCase = true) ->
+                            artPrompt = t.substringAfter(':').trim().trim('"').take(260).ifEmpty { artPrompt }
+                        t.startsWith("NOTE:", ignoreCase = true) || t.startsWith("CAPTION:", ignoreCase = true) ->
+                            note = t.substringAfter(':').trim().trim('"').take(260).ifEmpty { note }
+                    }
+                }
+                PaintComposition(artPrompt = artPrompt, title = title, caption = note)
+            }
         }
     }
 

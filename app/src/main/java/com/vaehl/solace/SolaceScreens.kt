@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.font.FontFamily
@@ -118,6 +119,7 @@ fun ChatScreen(
     persona: Persona,
     messages: List<ChatMessage>,
     streamingText: String?,
+    streamingSources: String? = null,
     isGenerating: Boolean,
     engineStatus: EngineStatus,
     voiceStatus: VoiceStatus,
@@ -129,6 +131,9 @@ fun ChatScreen(
     webMode: Boolean = false,
     paintingStage: String? = null,
     webLookupLabel: String? = null,
+    showChargingPaintPrompt: Boolean = false,
+    onAcceptChargingPaint: () -> Unit = {},
+    onDismissChargingPaint: () -> Unit = {},
     onCancelDoodleMode: () -> Unit = {},
     onCancelPaintMode: () -> Unit = {},
     onCancelWebMode: () -> Unit = {},
@@ -172,6 +177,40 @@ fun ChatScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        if (showChargingPaintPrompt && !isGenerating) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF1D152B))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Charging — let ${persona.name} paint in Studio?",
+                    color = Color(0xFFA78BFA),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "Paint",
+                    color = SolaceColors.Emerald,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable { onAcceptChargingPaint() }
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+                Text(
+                    text = "Later",
+                    color = SolaceColors.Muted,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .clickable { onDismissChargingPaint() }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
         if (!engineStatus.loaded) {
             Card(
                 modifier = Modifier
@@ -225,18 +264,27 @@ fun ChatScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(56.dp)
+                                .size(64.dp)
                                 .clip(CircleShape)
                                 .background(accent.copy(alpha = 0.16f))
                                 .border(1.5.dp, accent, CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = persona.name.take(1).uppercase(),
-                                color = accent,
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
+                            if (persona.name.equals("Solace", ignoreCase = true)) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.solace_avatar),
+                                    contentDescription = "Solace",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                )
+                            } else {
+                                Text(
+                                    text = persona.name.take(1).uppercase(),
+                                    color = accent,
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                         Spacer(Modifier.height(12.dp))
                         Text(persona.name, color = SolaceColors.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -376,6 +424,7 @@ fun ChatScreen(
                             personaId = persona.id,
                             role = "assistant",
                             text = streamingText.ifEmpty { "..." },
+                            sources = streamingSources,
                         ),
                         personaName = persona.name,
                         accent = accent,
@@ -812,7 +861,7 @@ private fun ChatBubble(
                                 is MessageSegment.TextPart -> {
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        text = seg.text,
+                                        text = remember(seg.text, accent) { parseSolaceMarkdown(seg.text, accent) },
                                         color = SolaceColors.Text,
                                         fontSize = 13.sp,
                                         lineHeight = 19.sp,
@@ -868,12 +917,55 @@ private fun ChatBubble(
                         }
                     } else {
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = msg.text,
-                            color = SolaceColors.Text,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                        )
+                        if (!isUser && !isSystem) {
+                            Text(
+                                text = remember(msg.text, accent) { parseSolaceMarkdown(msg.text, accent) },
+                                color = SolaceColors.Text,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                            )
+                        } else {
+                            Text(
+                                text = msg.text,
+                                color = SolaceColors.Text,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                            )
+                        }
+                    }
+                }
+                // Source Attribution Chips (Vault / Offline Wiki / Live Web)
+                val sourceList = remember(msg.sources) {
+                    msg.sources?.split("|")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                }
+                if (!isUser && !isSystem && sourceList.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        for (tag in sourceList) {
+                            val chipCol = when {
+                                tag.startsWith("Web:", ignoreCase = true) -> SolaceColors.Cyan
+                                tag.startsWith("Wiki:", ignoreCase = true) -> SolaceColors.Emerald
+                                else -> Color(0xFFA78BFA)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = chipCol.copy(alpha = 0.12f),
+                                border = BorderStroke(0.75.dp, chipCol.copy(alpha = 0.45f)),
+                            ) {
+                                Text(
+                                    text = tag,
+                                    color = chipCol,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                 }
                 if (!isStreaming && !isSystem && msg.text.length >= 6) {

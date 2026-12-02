@@ -2,8 +2,13 @@ package com.vaehl.solace
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.os.BatteryManager
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
@@ -12,6 +17,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +35,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -52,21 +60,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
+import java.util.Calendar
 import java.util.Locale
 
 private enum class SolaceTab(val label: String) {
     CHAT("Chat"),
+    STUDIO("Studio"),
     PERSONAS("Personas"),
     MEMORY("Memory"),
     MODELS("Models"),
@@ -120,12 +135,27 @@ private fun SolaceAppRoot(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
 
+    val appPrefs = remember { activity.getSharedPreferences("solace_app_prefs", Context.MODE_PRIVATE) }
     var activeTab by remember { mutableStateOf(SolaceTab.CHAT) }
     var personas by remember { mutableStateOf(db.listPersonas()) }
-    var activePersonaId by remember { mutableLongStateOf(personas.firstOrNull()?.id ?: 1L) }
+    var activePersonaId by remember {
+        val savedId = appPrefs.getLong("active_persona_id", -1L)
+        val valid = personas.firstOrNull { it.id == savedId }?.id ?: personas.firstOrNull()?.id ?: 1L
+        mutableLongStateOf(valid)
+    }
     val activePersona = personas.firstOrNull { it.id == activePersonaId } ?: personas.first()
+    var showClearDialog by remember { mutableStateOf(false) }
 
     var messages by remember(activePersonaId) { mutableStateOf(db.listMessages(activePersonaId)) }
+    var studioWorks by remember(activePersonaId) { mutableStateOf(db.listStudioWorks(activePersonaId)) }
+    val studioPrefs = remember { activity.getSharedPreferences("solace_studio_prefs", Context.MODE_PRIVATE) }
+    var autoDoodleEnabled by remember { mutableStateOf(studioPrefs.getBoolean("auto_doodle_enabled", true)) }
+    var isCharging by remember { mutableStateOf(false) }
+    var showChargingPaintPrompt by remember { mutableStateOf(false) }
+    var dismissedChargingThisSession by remember { mutableStateOf(false) }
+    var studioBusyStage by remember { mutableStateOf<String?>(null) }
+    var studioJob by remember { mutableStateOf<Job?>(null) }
+    var hasUnseenStudioWork by remember { mutableStateOf(false) }
     var memories by remember { mutableStateOf(db.listMemories()) }
     var feedbackList by remember(activePersonaId) { mutableStateOf(db.listRecentFeedback(activePersonaId)) }
     var ratedMessages by remember(activePersonaId) { mutableStateOf<Map<Long, Boolean>>(emptyMap()) }
@@ -148,16 +178,21 @@ private fun SolaceAppRoot(
     var engineStatus by remember { mutableStateOf(engine.currentStatus()) }
     var voiceStatus by remember { mutableStateOf(voice.currentStatus()) }
     var micLevel by remember { mutableFloatStateOf(0f) }
-    var autoSpeak by rememberSaveable { mutableStateOf(true) }
+    var autoSpeak by rememberSaveable { mutableStateOf(false) }
     var doodleMode by rememberSaveable { mutableStateOf(false) }
     var paintMode by rememberSaveable { mutableStateOf(false) }
     var webMode by rememberSaveable { mutableStateOf(false) }
     var paintingStage by remember { mutableStateOf<String?>(null) }
     var webLookupLabel by remember { mutableStateOf<String?>(null) }
     var knowledgePacks by remember { mutableStateOf<List<KnowledgePackInfo>>(emptyList()) }
-    var preferredBackend by remember { mutableStateOf(PreferredBackend.AUTO) }
+    var preferredBackend by remember {
+        val savedName = appPrefs.getString("preferred_backend", PreferredBackend.AUTO.name)
+        val parsed = PreferredBackend.entries.firstOrNull { it.name == savedName } ?: PreferredBackend.AUTO
+        mutableStateOf(parsed)
+    }
 
     var streamingText by remember { mutableStateOf<String?>(null) }
+    var streamingSources by remember { mutableStateOf<String?>(null) }
     var genJob by remember { mutableStateOf<Job?>(null) }
     var pendingImagePath by rememberSaveable { mutableStateOf<String?>(null) }
     var cameraTempPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -178,6 +213,216 @@ private fun SolaceAppRoot(
         onDispose {
             voice.onStatusChanged = null
             voice.onMicLevel = null
+        }
+    }
+
+    // Live device charging state monitor — SD-Turbo autonomous painting only prompts when charging
+    DisposableEffect(activity) {
+        fun checkCharging(intent: Intent?): Boolean {
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            return status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        }
+        val initial = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val initCharging = checkCharging(initial)
+        isCharging = initCharging
+        if (initCharging && !dismissedChargingThisSession && modelManager.getInstalledPaintModel() != null) {
+            showChargingPaintPrompt = true
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val nowCharging = checkCharging(intent)
+                val wasCharging = isCharging
+                isCharging = nowCharging
+                if (nowCharging && !wasCharging) {
+                    dismissedChargingThisSession = false
+                    if (modelManager.getInstalledPaintModel() != null) {
+                        showChargingPaintPrompt = true
+                    }
+                } else if (!nowCharging) {
+                    showChargingPaintPrompt = false
+                    dismissedChargingThisSession = false
+                }
+            }
+        }
+        activity.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        onDispose {
+            runCatching { activity.unregisterReceiver(receiver) }
+        }
+    }
+
+    fun currentTimeOfDayLabel(): String {
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return when (h) {
+            in 5..8 -> "early morning"
+            in 9..11 -> "late morning"
+            in 12..16 -> "afternoon"
+            in 17..20 -> "evening"
+            in 21..23 -> "night"
+            else -> "quiet late night"
+        }
+    }
+
+    fun buildStudioInspiration(): String {
+        val sb = StringBuilder()
+        val core = vault.getCoreMemoryText().trim()
+        if (core.isNotBlank()) sb.append(core.take(650)).append("\n\n")
+        val recentChat = messages.takeLast(6).joinToString("\n") { m ->
+            val who = if (m.role == "user") "User" else activePersona.name
+            "$who: ${DoodleParser.summarizeDoodlesForContext(m.text).replace('\n', ' ').take(140)}"
+        }
+        if (recentChat.isNotBlank()) sb.append("Recent chat:\n").append(recentChat)
+        return sb.toString().trim()
+    }
+
+    fun runStudioDoodle(triggerSource: String) {
+        if (!engineStatus.loaded) {
+            if (triggerSource != "daydream") {
+                scope.launch { snackbar.showSnackbar("Load a Gemma model in Models first so ${activePersona.name} can doodle.") }
+            }
+            return
+        }
+        if (genJob?.isActive == true || studioJob?.isActive == true) return
+        studioJob = scope.launch {
+            studioBusyStage = if (triggerSource == "daydream") {
+                "${activePersona.name} is daydreaming a sketch..."
+            } else {
+                "${activePersona.name} is sketching on blank paper..."
+            }
+            try {
+                val res = engine.improviseStudioDoodle(
+                    persona = activePersona,
+                    inspirationContext = buildStudioInspiration(),
+                    recentStudioTitles = studioWorks.map { it.title },
+                    timeOfDayLabel = currentTimeOfDayLabel(),
+                )
+                res.onSuccess { d ->
+                    val work = StudioWork(
+                        personaId = activePersona.id,
+                        kind = "svg",
+                        title = d.title,
+                        artistNote = d.artistNote,
+                        svgMarkup = d.svgMarkup,
+                        triggerSource = triggerSource,
+                    )
+                    val id = db.insertStudioWork(work)
+                    studioWorks = listOf(work.copy(id = id)) + studioWorks
+                    studioPrefs.edit().putLong("last_auto_doodle_at", System.currentTimeMillis()).apply()
+                    if (activeTab != SolaceTab.STUDIO) {
+                        hasUnseenStudioWork = true
+                        snackbar.showSnackbar("${activePersona.name} left a new doodle in Studio: \"${d.title}\"")
+                    }
+                }.onFailure { err ->
+                    if (triggerSource != "daydream") {
+                        snackbar.showSnackbar(err.message ?: "Doodle failed — try handing her paper again")
+                    }
+                }
+            } finally {
+                studioBusyStage = null
+            }
+        }
+    }
+
+    fun runStudioPaint(triggerSource: String) {
+        val installedPaint = modelManager.getInstalledPaintModel()
+        if (installedPaint == null) {
+            scope.launch { snackbar.showSnackbar("Download SD-Turbo in Models to unlock Studio Oil Painting!") }
+            activeTab = SolaceTab.MODELS
+            return
+        }
+        if (genJob?.isActive == true || studioJob?.isActive == true) {
+            scope.launch { snackbar.showSnackbar("${activePersona.name} is busy right now — try in a moment.") }
+            return
+        }
+        val (paintFile, paintSpec) = installedPaint
+        showChargingPaintPrompt = false
+        dismissedChargingThisSession = true
+        studioJob = scope.launch {
+            val prevModelPath = engineStatus.modelPath
+            val prevVision = engineStatus.visionEnabled
+            val wasEngineLoaded = engineStatus.loaded
+            try {
+                studioBusyStage = "${activePersona.name} is dreaming up a painting..."
+                val comp = if (wasEngineLoaded) {
+                    engine.improviseStudioPainting(
+                        persona = activePersona,
+                        inspirationContext = buildStudioInspiration(),
+                        recentStudioTitles = studioWorks.map { it.title },
+                        timeOfDayLabel = currentTimeOfDayLabel(),
+                    ).getOrElse {
+                        PaintComposition(
+                            artPrompt = "warm oil painting of a lantern-lit studio looking out onto a starry night sky, painterly brushstrokes",
+                            title = "Starlit Studio",
+                            caption = "Painted something quiet from imagination while plugged in.",
+                        )
+                    }
+                } else {
+                    PaintComposition(
+                        artPrompt = "warm oil painting of a peaceful cozy cabin under golden northern lights, rich storybook style",
+                        title = "Northern Lights Cabin",
+                        caption = "Painted a cozy daydream while your phone was charging.",
+                    )
+                }
+
+                if (wasEngineLoaded) {
+                    studioBusyStage = "Pausing Gemma to free RAM for SD-Turbo..."
+                    engine.unload()
+                    engineStatus = engine.currentStatus()
+                }
+
+                val paintRes = paintEngine.paint(
+                    modelFile = paintFile,
+                    spec = paintSpec,
+                    prompt = comp.artPrompt,
+                    onStage = { st -> scope.launch(Dispatchers.Main) { studioBusyStage = st } },
+                )
+
+                paintRes.onSuccess { pr ->
+                    val work = StudioWork(
+                        personaId = activePersona.id,
+                        kind = "paint",
+                        title = comp.title,
+                        artistNote = comp.caption,
+                        imagePath = pr.file.absolutePath,
+                        triggerSource = triggerSource,
+                    )
+                    val id = db.insertStudioWork(work)
+                    studioWorks = listOf(work.copy(id = id)) + studioWorks
+                    if (activeTab != SolaceTab.STUDIO) {
+                        hasUnseenStudioWork = true
+                        snackbar.showSnackbar("${activePersona.name} painted \"${comp.title}\" in her Studio!")
+                    }
+                }.onFailure { err ->
+                    snackbar.showSnackbar("Studio paint failed: ${err.message}")
+                }
+            } catch (_: CancellationException) {
+                // User stopped studio paint
+            } finally {
+                studioBusyStage = null
+                if (wasEngineLoaded && !prevModelPath.isNullOrBlank()) {
+                    val prevFile = File(prevModelPath)
+                    if (prevFile.exists()) {
+                        engineStatus = engineStatus.copy(loading = true, error = null)
+                        val reloadRes = engine.loadModel(prevFile, preferredBackend, enableVision = prevVision)
+                        engineStatus = reloadRes.getOrElse { err ->
+                            EngineStatus(loaded = false, loading = false, error = err.message ?: "Reload failed")
+                        }
+                    }
+                }
+                ramInfo = modelManager.getDeviceRamInfo()
+            }
+        }
+    }
+
+    // Autonomous SVG Daydream loop — lightweight SVG doodles can happen whenever idle (4h cooldown)
+    LaunchedEffect(engineStatus.loaded, autoDoodleEnabled, activePersonaId) {
+        if (!engineStatus.loaded || !autoDoodleEnabled) return@LaunchedEffect
+        delay(8_000L)
+        val now = System.currentTimeMillis()
+        val lastAt = studioPrefs.getLong("last_auto_doodle_at", 0L)
+        val cooldownMs = 4L * 60L * 60L * 1000L
+        val due = studioWorks.isEmpty() || (now - lastAt) >= cooldownMs
+        if (due && genJob?.isActive != true && studioJob?.isActive != true && streamingText == null && paintingStage == null) {
+            runStudioDoodle(triggerSource = "daydream")
         }
     }
 
@@ -395,6 +640,14 @@ private fun SolaceAppRoot(
                 recallHits.joinToString("\n") { h -> "- [${h.notePath} / ${h.heading}]: ${h.snippet}" }
             } else null
 
+            val sourceBadges = mutableListOf<String>()
+            if (recallHits.isNotEmpty()) {
+                recallHits.take(2).forEach { h ->
+                    val shortNote = h.notePath.substringAfterLast('/').removeSuffix(".md").take(22)
+                    sourceBadges.add("Vault: $shortNote (${h.mode})")
+                }
+            }
+
             val worldParts = mutableListOf<String>()
             if (useWeb && prompt.isNotBlank()) {
                 webLookupLabel = "Searching live web & news..."
@@ -403,16 +656,24 @@ private fun SolaceAppRoot(
                 val formattedWeb = webSearch.formatForPrompt(webRes)
                 if (!formattedWeb.isNullOrBlank()) {
                     worldParts.add(formattedWeb)
-                    scope.launch { snackbar.showSnackbar("Web: grounded with ${webRes.snippets.size} live sources") }
+                    sourceBadges.add("Web: ${webRes.snippets.size} live sources")
                 } else if (!webRes.error.isNullOrBlank()) {
                     scope.launch { snackbar.showSnackbar("Web lookup skipped: ${webRes.error}") }
                 }
             }
             if (!useDoodle && prompt.isNotBlank() && knowledgePacks.any { it.enabled }) {
                 val kbHits = knowledgeBase.queryOffline(prompt, topK = 3, embedder = embedder)
-                knowledgeBase.formatForPrompt(kbHits)?.let { worldParts.add(it) }
+                if (kbHits.isNotEmpty()) {
+                    knowledgeBase.formatForPrompt(kbHits)?.let { worldParts.add(it) }
+                    kbHits.take(2).forEach { kh ->
+                        val yr = if (kh.year > 0) " '${kh.year % 100}" else ""
+                        sourceBadges.add("Wiki: ${kh.title.take(24)}$yr")
+                    }
+                }
             }
             val worldCtx = worldParts.joinToString("\n\n").ifBlank { null }
+            val sourcesJoined = sourceBadges.distinct().joinToString("|").ifBlank { null }
+            streamingSources = sourcesJoined
 
             val shouldSpeak = autoSpeak && voice.currentStatus().ttsLoaded
             var spokenOffset = 0
@@ -464,11 +725,13 @@ private fun SolaceAppRoot(
                     }
                 }
                 streamingText = null
+                streamingSources = null
                 if (finalReply.isNotBlank()) {
                     val botMsg = ChatMessage(
                         personaId = activePersona.id,
                         role = "assistant",
                         text = finalReply,
+                        sources = sourcesJoined,
                         latencyMs = finalLat,
                         tokPerSec = finalTps,
                     )
@@ -479,11 +742,13 @@ private fun SolaceAppRoot(
                 webLookupLabel = null
                 val partial = streamingText.orEmpty().trim()
                 streamingText = null
+                streamingSources = null
                 if (partial.isNotBlank()) {
                     val botMsg = ChatMessage(
                         personaId = activePersona.id,
                         role = "assistant",
                         text = "$partial [stopped]",
+                        sources = sourcesJoined,
                     )
                     val bid = db.insertMessage(botMsg)
                     messages = messages + botMsg.copy(id = bid)
@@ -491,6 +756,7 @@ private fun SolaceAppRoot(
             } catch (t: Throwable) {
                 webLookupLabel = null
                 streamingText = null
+                streamingSources = null
                 val errMsg = ChatMessage(
                     personaId = activePersona.id,
                     role = "system",
@@ -639,13 +905,22 @@ private fun SolaceAppRoot(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
                                 .background(accent.copy(alpha = 0.2f))
                                 .border(1.5.dp, accent, CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(activePersona.name.take(1).uppercase(), color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            if (activePersona.name.equals("Solace", ignoreCase = true)) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.solace_avatar),
+                                    contentDescription = "Solace",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                )
+                            } else {
+                                Text(activePersona.name.take(1).uppercase(), color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            }
                         }
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -784,15 +1059,7 @@ private fun SolaceAppRoot(
                                     color = SolaceColors.Muted,
                                     fontSize = 11.sp,
                                     modifier = Modifier
-                                        .clickable {
-                                            genJob?.cancel()
-                                            voice.stopSpeaking()
-                                            streamingText = null
-                                            doodleMode = false
-                                            db.clearMessages(activePersona.id)
-                                            messages = emptyList()
-                                            scope.launch { engine.resetConversation() }
-                                        }
+                                        .clickable { showClearDialog = true }
                                         .padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                             }
@@ -820,10 +1087,13 @@ private fun SolaceAppRoot(
                             border = if (sel) BorderStroke(1.dp, accent.copy(alpha = 0.7f)) else null,
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(horizontal = 3.dp)
+                                .padding(horizontal = 2.dp)
                                 .clickable {
                                     activeTab = tab
-                                    if (tab == SolaceTab.MODELS) {
+                                    if (tab == SolaceTab.STUDIO) {
+                                        hasUnseenStudioWork = false
+                                        studioWorks = db.listStudioWorks(activePersona.id)
+                                    } else if (tab == SolaceTab.MODELS) {
                                         ramInfo = modelManager.getDeviceRamInfo()
                                         installedModels = modelManager.listInstalledModels()
                                         installedPaintNames = ModelManager.PAINT_MODELS.filter { modelManager.isPaintModelInstalled(it.fileName) }.map { it.fileName }.toSet()
@@ -837,11 +1107,12 @@ private fun SolaceAppRoot(
                                 modifier = Modifier.padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
+                                val badgeDot = if (tab == SolaceTab.STUDIO && hasUnseenStudioWork) " •" else ""
                                 Text(
-                                    text = tab.label,
-                                    color = if (sel) accent else SolaceColors.Muted,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                    text = tab.label + badgeDot,
+                                    color = if (sel) accent else if (badgeDot.isNotEmpty()) SolaceColors.Amber else SolaceColors.Muted,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (sel || badgeDot.isNotEmpty()) FontWeight.Bold else FontWeight.Normal,
                                 )
                             }
                         }
@@ -860,6 +1131,7 @@ private fun SolaceAppRoot(
                     persona = activePersona,
                     messages = messages,
                     streamingText = streamingText,
+                    streamingSources = streamingSources,
                     isGenerating = genJob?.isActive == true,
                     engineStatus = engineStatus,
                     voiceStatus = voiceStatus,
@@ -870,6 +1142,16 @@ private fun SolaceAppRoot(
                     webMode = webMode,
                     paintingStage = paintingStage,
                     webLookupLabel = webLookupLabel,
+                    showChargingPaintPrompt = showChargingPaintPrompt && installedPaintNames.isNotEmpty() && studioBusyStage == null,
+                    onAcceptChargingPaint = {
+                        activeTab = SolaceTab.STUDIO
+                        hasUnseenStudioWork = false
+                        runStudioPaint(triggerSource = "charging_paint")
+                    },
+                    onDismissChargingPaint = {
+                        showChargingPaintPrompt = false
+                        dismissedChargingThisSession = true
+                    },
                     onCancelDoodleMode = { doodleMode = false },
                     onCancelPaintMode = { paintMode = false },
                     onCancelWebMode = { webMode = false },
@@ -983,6 +1265,73 @@ private fun SolaceAppRoot(
                     onOpenModels = { activeTab = SolaceTab.MODELS },
                 )
 
+                SolaceTab.STUDIO -> StudioScreen(
+                    persona = activePersona,
+                    works = studioWorks,
+                    isCharging = isCharging,
+                    hasPaintModel = installedPaintNames.isNotEmpty(),
+                    showChargingPaintPrompt = showChargingPaintPrompt && installedPaintNames.isNotEmpty(),
+                    autoDoodleEnabled = autoDoodleEnabled,
+                    engineLoaded = engineStatus.loaded,
+                    busyStage = studioBusyStage,
+                    vaultLinked = vaultStatus.linked,
+                    onToggleAutoDoodle = { enabled ->
+                        autoDoodleEnabled = enabled
+                        studioPrefs.edit().putBoolean("auto_doodle_enabled", enabled).apply()
+                    },
+                    onHandPaperDoodle = { runStudioDoodle(triggerSource = "blank_canvas") },
+                    onOpenEaselPaint = { fromChargingPrompt ->
+                        runStudioPaint(triggerSource = if (fromChargingPrompt) "charging_paint" else "blank_canvas")
+                    },
+                    onDismissChargingPrompt = {
+                        showChargingPaintPrompt = false
+                        dismissedChargingThisSession = true
+                    },
+                    onStopStudio = {
+                        paintEngine.cancelActive()
+                        studioJob?.cancel()
+                    },
+                    onAskSolaceAboutWork = { work, bmp ->
+                        scope.launch {
+                            val attachPath = withContext(Dispatchers.IO) {
+                                if (!work.imagePath.isNullOrBlank() && File(work.imagePath).exists()) {
+                                    work.imagePath
+                                } else if (bmp != null) {
+                                    val dir = File(activity.filesDir, "attachments").apply { mkdirs() }
+                                    val f = File(dir, "studio_${work.id}.png")
+                                    FileOutputStream(f).use { fos -> bmp.compress(Bitmap.CompressFormat.PNG, 100, fos) }
+                                    f.absolutePath
+                                } else null
+                            }
+                            if (attachPath != null) {
+                                pendingImagePath = attachPath
+                                activeTab = SolaceTab.CHAT
+                                snackbar.showSnackbar("Attached '${work.title}' — ask ${activePersona.name} what inspired it!")
+                            }
+                        }
+                    },
+                    onSaveGallery = { title, bmp ->
+                        scope.launch {
+                            val res = DoodleRenderer.saveToGallery(activity, title, bmp)
+                            res.onSuccess { loc -> snackbar.showSnackbar("Saved to Gallery ($loc)") }
+                                .onFailure { err -> snackbar.showSnackbar("Gallery save failed: ${err.message}") }
+                        }
+                    },
+                    onSaveObsidian = { title, bmp ->
+                        scope.launch {
+                            val bytes = withContext(Dispatchers.Default) { DoodleRenderer.encodePngBytes(bmp) }
+                            val res = vault.saveDoodleToVault(activePersona.name, title, bytes)
+                            res.onSuccess { rel -> snackbar.showSnackbar("Archived to Obsidian ($rel)") }
+                                .onFailure { err -> snackbar.showSnackbar("Obsidian save failed: ${err.message}") }
+                        }
+                    },
+                    onDeleteWork = { work ->
+                        db.deleteStudioWork(work.id)
+                        studioWorks = db.listStudioWorks(activePersona.id)
+                    },
+                    onOpenModels = { activeTab = SolaceTab.MODELS },
+                )
+
                 SolaceTab.PERSONAS -> PersonaStudioScreen(
                     personas = personas,
                     activePersonaId = activePersona.id,
@@ -990,6 +1339,7 @@ private fun SolaceAppRoot(
                     onSelectPersona = { p ->
                         voice.stopSpeaking()
                         activePersonaId = p.id
+                        appPrefs.edit().putLong("active_persona_id", p.id).apply()
                         messages = db.listMessages(p.id)
                         activeTab = SolaceTab.CHAT
                     },
@@ -997,6 +1347,7 @@ private fun SolaceAppRoot(
                         val savedId = db.upsertPersona(p)
                         personas = db.listPersonas()
                         activePersonaId = savedId
+                        appPrefs.edit().putLong("active_persona_id", savedId).apply()
                         scope.launch {
                             engine.resetConversation()
                             snackbar.showSnackbar("Saved persona ${p.name}")
@@ -1143,7 +1494,10 @@ private fun SolaceAppRoot(
                     downloadDetail = downloadDetail,
                     hfToken = hfToken,
                     onHfTokenChange = { hfToken = it },
-                    onBackendChange = { preferredBackend = it },
+                    onBackendChange = { b ->
+                        preferredBackend = b
+                        appPrefs.edit().putString("preferred_backend", b.name).apply()
+                    },
                     onLoadModel = { m ->
                         scope.launch {
                             engineStatus = engineStatus.copy(loading = true, error = null)
@@ -1385,6 +1739,85 @@ private fun SolaceAppRoot(
                         ramInfo = modelManager.getDeviceRamInfo()
                     },
                 )
+            }
+        }
+    }
+
+    if (showClearDialog) {
+        val canJournalFirst = vaultStatus.linked && engineStatus.loaded && !isDistilling
+        fun performClearChat() {
+            genJob?.cancel()
+            voice.stopSpeaking()
+            streamingText = null
+            streamingSources = null
+            doodleMode = false
+            paintMode = false
+            webMode = false
+            db.clearMessages(activePersona.id)
+            messages = emptyList()
+            scope.launch { engine.resetConversation() }
+        }
+        Dialog(onDismissRequest = { showClearDialog = false }) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = SolaceColors.Card,
+                border = BorderStroke(1.dp, SolaceColors.Border),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Clear Conversation?", color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        text = if (canJournalFirst) {
+                            "Save this chat's 50/50 takeaways to your Obsidian Journal before clearing so ${activePersona.name} remembers it?"
+                        } else {
+                            "This clears the visible messages for ${activePersona.name} and starts a fresh context window."
+                        },
+                        color = SolaceColors.Muted,
+                        fontSize = 12.sp,
+                    )
+                    if (canJournalFirst) {
+                        Button(
+                            onClick = {
+                                showClearDialog = false
+                                isDistilling = true
+                                val snapshot = messages.toList()
+                                scope.launch {
+                                    val res = engine.distillConversationToBullets(activePersona.name, snapshot)
+                                    res.onSuccess { bullets ->
+                                        val w = vault.appendJournalEntry(activePersona.name, bullets)
+                                        vaultStatus = vault.currentStatus()
+                                        w.onSuccess { rel ->
+                                            performClearChat()
+                                            snackbar.showSnackbar("Journaled ($rel) & cleared chat!")
+                                        }.onFailure { err ->
+                                            snackbar.showSnackbar("Journal failed (chat kept): ${err.message}")
+                                        }
+                                    }.onFailure { err ->
+                                        snackbar.showSnackbar("Journal failed (chat kept): ${err.message}")
+                                    }
+                                    isDistilling = false
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA78BFA)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Journal to Obsidian & Clear", color = SolaceColors.Bg, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { showClearDialog = false }) {
+                            Text("Cancel", color = SolaceColors.Muted, fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        TextButton(
+                            onClick = {
+                                showClearDialog = false
+                                performClearChat()
+                            }
+                        ) {
+                            Text("Just Clear", color = SolaceColors.Crimson, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
     }
