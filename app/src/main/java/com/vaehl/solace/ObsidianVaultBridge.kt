@@ -49,6 +49,8 @@ class ObsidianVaultBridge(private val context: Context) {
         private const val PLAYBOOK_HISTORY_FILE = "Playbook_History.md"
         private const val FEEDBACK_FILE = "Feedback_Log.md"
         private const val JOURNAL_DIR = "Journal"
+        private const val SKETCHBOOK_DIR = "Sketchbook"
+        private const val SKETCHBOOK_LOG = "Sketchbook.md"
 
         private val STOP_WORDS = setOf(
             "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were",
@@ -491,6 +493,48 @@ class ObsidianVaultBridge(private val context: Context) {
             cachedPlaybook = fullDoc.take(1800).trim()
             reindexVault()
             "$SOLACE_DIR/$PLAYBOOK_FILE"
+        }
+    }
+
+    suspend fun saveDoodleToVault(
+        personaName: String,
+        title: String,
+        pngBytes: ByteArray,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = getRootDoc() ?: error("Link an Obsidian vault folder in Memory first.")
+            ensureSolaceStructure(root.uri)
+            val solaceDir = root.findFile(SOLACE_DIR) ?: error("Missing Solace/ folder")
+            val sketchDir = solaceDir.findFile(SKETCHBOOK_DIR)?.takeIf { it.isDirectory }
+                ?: solaceDir.createDirectory(SKETCHBOOK_DIR)
+                ?: error("Could not create Solace/Sketchbook/")
+
+            val tsFile = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(Date())
+            val tsPretty = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+            val slug = DoodleRenderer.slugifyTitle(title)
+            val imgName = "${tsFile}_${slug}.png"
+            val imgDoc = sketchDir.createFile("image/png", imgName)
+                ?: error("Could not create PNG in Obsidian Sketchbook")
+
+            context.contentResolver.openOutputStream(imgDoc.uri, "w")?.use { out ->
+                out.write(pngBytes)
+            } ?: error("Could not write PNG bytes to Obsidian")
+
+            val actualName = imgDoc.name ?: imgName
+            val logDoc = sketchDir.findFile(SKETCHBOOK_LOG)
+                ?: sketchDir.createFile("text/markdown", SKETCHBOOK_LOG)
+            if (logDoc != null) {
+                val existing = readText(logDoc.uri).orEmpty()
+                val header = if (existing.isBlank()) {
+                    "# $personaName's Sandbox Sketchbook\n\n_Doodles sketched by $personaName and archived from Solace._\n\n"
+                } else {
+                    existing.trimEnd() + "\n\n"
+                }
+                val entry = "## $title ($tsPretty)\n![[$actualName]]\n"
+                writeText(logDoc.uri, header + entry)
+            }
+
+            "$SOLACE_DIR/$SKETCHBOOK_DIR/$actualName"
         }
     }
 

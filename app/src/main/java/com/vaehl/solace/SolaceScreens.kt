@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -58,6 +59,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,11 +123,21 @@ fun ChatScreen(
     voiceStatus: VoiceStatus,
     micLevel: Float,
     pendingImagePath: String?,
+    vaultLinked: Boolean = false,
+    doodleMode: Boolean = false,
+    paintMode: Boolean = false,
+    paintingStage: String? = null,
+    onCancelDoodleMode: () -> Unit = {},
+    onCancelPaintMode: () -> Unit = {},
+    onInspectPainting: (String) -> Unit = {},
     onSend: (String) -> Unit,
+    onSendDoodle: (String) -> Unit = onSend,
     onStop: () -> Unit,
     onMicClick: () -> Unit,
     onStopSpeaking: () -> Unit,
     onSpeakMessage: (String) -> Unit,
+    onSaveDoodleGallery: (title: String, bitmap: Bitmap) -> Unit = { _, _ -> },
+    onSaveDoodleVault: (title: String, bitmap: Bitmap) -> Unit = { _, _ -> },
     onRateMessage: (msgId: Long, landed: Boolean, text: String) -> Unit,
     ratedMessages: Map<Long, Boolean>,
     onPickPhoto: () -> Unit,
@@ -135,10 +148,11 @@ fun ChatScreen(
 ) {
     val accent = parseHexColor(persona.accentHex)
     var inputText by remember { mutableStateOf("") }
+    var lightboxDoodle by remember { mutableStateOf<Pair<String, Bitmap>?>(null) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, streamingText?.length) {
-        val total = messages.size + (if (streamingText != null) 1 else 0)
+    LaunchedEffect(messages.size, streamingText?.length, paintingStage) {
+        val total = messages.size + (if (streamingText != null) 1 else 0) + (if (paintingStage != null) 1 else 0)
         if (total > 0) {
             runCatching { listState.animateScrollToItem(total - 1) }
         }
@@ -217,10 +231,43 @@ fun ChatScreen(
                         Text(persona.tagline, color = SolaceColors.Muted, fontSize = 12.sp)
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            text = "100% private on-device · Attach a photo or say hi.",
+                            text = "100% private on-device · Attach a photo, talk, or ask for a doodle.",
                             color = SolaceColors.Muted.copy(alpha = 0.85f),
                             fontSize = 11.sp,
                         )
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SolaceColors.Card,
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                                modifier = Modifier.clickable {
+                                    if (!isGenerating) onSendDoodle("Doodle a cozy little campfire under a starry sky!")
+                                },
+                            ) {
+                                Text(
+                                    text = "Doodle a campfire",
+                                    color = accent,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SolaceColors.Card,
+                                border = BorderStroke(1.dp, SolaceColors.Border),
+                                modifier = Modifier.clickable {
+                                    if (!isGenerating) onSendDoodle("Sketch a sleepy cat curled up in a sunbeam!")
+                                },
+                            ) {
+                                Text(
+                                    text = "Sketch a sleepy cat",
+                                    color = SolaceColors.Text,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -231,11 +278,52 @@ fun ChatScreen(
                     personaName = persona.name,
                     accent = accent,
                     canSpeak = voiceStatus.ttsLoaded,
+                    vaultLinked = vaultLinked,
                     rated = ratedMessages[msg.id],
                     onSpeak = onSpeakMessage,
                     onRate = { landed -> onRateMessage(msg.id, landed, msg.text) },
                     onPinMemory = onPinMemory,
+                    onZoomDoodle = { title, bmp -> lightboxDoodle = title to bmp },
+                    onSaveDoodleGallery = onSaveDoodleGallery,
+                    onSaveDoodleVault = onSaveDoodleVault,
+                    onInspectPainting = onInspectPainting,
                 )
+            }
+
+            if (paintingStage != null) {
+                item(key = "painting_progress") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 332.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1426)),
+                        border = BorderStroke(1.dp, Color(0xFFA78BFA).copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFFA78BFA),
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "${persona.name}'s Paint Easel",
+                                    color = Color(0xFFA78BFA),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = paintingStage,
+                                    color = SolaceColors.Text,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (streamingText != null) {
@@ -251,6 +339,7 @@ fun ChatScreen(
                         accent = accent,
                         isStreaming = true,
                         canSpeak = false,
+                        vaultLinked = vaultLinked,
                         onSpeak = {},
                         onPinMemory = {},
                     )
@@ -324,10 +413,49 @@ fun ChatScreen(
             }
         }
 
+        // Doodle / Paint mode armed banner (one-shot for next prompt)
+        if (doodleMode || paintMode) {
+            val isPaint = paintMode
+            val bannerBg = if (isPaint) Color(0xFF1D152B) else Color(0xFF241C0D)
+            val bannerAccent = if (isPaint) Color(0xFFA78BFA) else SolaceColors.Amber
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(bannerBg)
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (isPaint) {
+                        "Paint Mode ON — next prompt asks ${persona.name} to paint (512x512 offline)"
+                    } else {
+                        "Doodle Mode ON — next prompt asks ${persona.name} to sketch"
+                    },
+                    color = bannerAccent,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "Off",
+                    color = SolaceColors.Muted,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .clickable { if (isPaint) onCancelPaintMode() else onCancelDoodleMode() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+
         // Composer bar
+        val modeAccent = when {
+            paintMode -> Color(0xFFA78BFA)
+            doodleMode -> SolaceColors.Amber
+            else -> accent
+        }
         Surface(
             color = SolaceColors.Card,
-            border = BorderStroke(1.dp, SolaceColors.Border),
+            border = BorderStroke(1.dp, if (doodleMode || paintMode) modeAccent.copy(alpha = 0.7f) else SolaceColors.Border),
         ) {
             Row(
                 modifier = Modifier
@@ -373,10 +501,20 @@ fun ChatScreen(
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("Message ${persona.name}...", color = SolaceColors.Muted, fontSize = 12.sp) },
+                    placeholder = {
+                        Text(
+                            text = when {
+                                paintMode -> "What should ${persona.name} paint?"
+                                doodleMode -> "What should ${persona.name} doodle?"
+                                else -> "Message ${persona.name}..."
+                            },
+                            color = if (doodleMode || paintMode) modeAccent.copy(alpha = 0.85f) else SolaceColors.Muted,
+                            fontSize = 12.sp,
+                        )
+                    },
                     modifier = Modifier.weight(1f),
                     maxLines = 4,
-                    colors = solaceFieldColors(accent),
+                    colors = solaceFieldColors(modeAccent),
                 )
                 Spacer(Modifier.width(5.dp))
                 if (isGenerating) {
@@ -398,11 +536,88 @@ fun ChatScreen(
                             }
                         },
                         enabled = (inputText.isNotBlank() || !pendingImagePath.isNullOrBlank()),
-                        colors = ButtonDefaults.buttonColors(containerColor = accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = modeAccent),
                         contentPadding = PaddingValues(horizontal = 14.dp),
                         modifier = Modifier.height(44.dp),
                     ) {
-                        Text("Send", color = SolaceColors.Bg, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(
+                            text = when {
+                                paintMode -> "Paint"
+                                doodleMode -> "Draw"
+                                else -> "Send"
+                            },
+                            color = SolaceColors.Bg,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val zoomed = lightboxDoodle
+    if (zoomed != null) {
+        val (zoomTitle, zoomBmp) = zoomed
+        Dialog(
+            onDismissRequest = { lightboxDoodle = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = SolaceColors.Card,
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = zoomTitle,
+                            color = SolaceColors.Text,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { lightboxDoodle = null }) {
+                            Text("Close", color = SolaceColors.Muted, fontSize = 12.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Image(
+                        bitmap = zoomBmp.asImageBitmap(),
+                        contentDescription = zoomTitle,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, SolaceColors.Border, RoundedCornerShape(10.dp)),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSaveDoodleGallery(zoomTitle, zoomBmp) },
+                            border = BorderStroke(1.dp, SolaceColors.Cyan),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("Save PNG", color = SolaceColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (vaultLinked) {
+                            Button(
+                                onClick = { onSaveDoodleVault(zoomTitle, zoomBmp) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA78BFA)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("Save to Obsidian", color = SolaceColors.Bg, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
@@ -417,10 +632,15 @@ private fun ChatBubble(
     accent: Color,
     isStreaming: Boolean = false,
     canSpeak: Boolean = false,
+    vaultLinked: Boolean = false,
     rated: Boolean? = null,
     onSpeak: (String) -> Unit = {},
     onRate: (Boolean) -> Unit = {},
     onPinMemory: (String) -> Unit,
+    onZoomDoodle: (title: String, bitmap: Bitmap) -> Unit = { _, _ -> },
+    onSaveDoodleGallery: (title: String, bitmap: Bitmap) -> Unit = { _, _ -> },
+    onSaveDoodleVault: (title: String, bitmap: Bitmap) -> Unit = { _, _ -> },
+    onInspectPainting: (String) -> Unit = {},
 ) {
     val isUser = msg.role == "user"
     val isSystem = msg.role == "system"
@@ -435,12 +655,21 @@ private fun ChatBubble(
         else -> SolaceColors.Border
     }
 
+    val segments = remember(msg.text, isStreaming, isUser, isSystem) {
+        if (!isUser && !isSystem) {
+            DoodleParser.parseMessageSegments(msg.text, isStreaming = isStreaming)
+        } else {
+            emptyList()
+        }
+    }
+    val hasDoodle = segments.any { it is MessageSegment.DoodlePart || it is MessageSegment.SketchingInProgress }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
     ) {
         Card(
-            modifier = Modifier.widthIn(max = 310.dp),
+            modifier = Modifier.widthIn(max = if (hasDoodle) 332.dp else 310.dp),
             colors = CardDefaults.cardColors(containerColor = bg),
             border = BorderStroke(1.dp, border),
             shape = RoundedCornerShape(12.dp),
@@ -455,7 +684,8 @@ private fun ChatBubble(
                     )
                     if (isStreaming) {
                         Spacer(Modifier.width(6.dp))
-                        Text("typing...", color = SolaceColors.Muted, fontSize = 10.sp)
+                        val statusWord = if (segments.any { it is MessageSegment.SketchingInProgress }) "sketching..." else "typing..."
+                        Text(statusWord, color = SolaceColors.Muted, fontSize = 10.sp)
                     } else if (!isUser && !isSystem && msg.latencyMs > 0L) {
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -467,29 +697,126 @@ private fun ChatBubble(
                 }
                 if (!msg.imagePath.isNullOrBlank()) {
                     val bmp by produceState<Bitmap?>(initialValue = null, msg.imagePath) {
-                        value = withContext(Dispatchers.IO) { ImageUtils.decodeThumbnail(msg.imagePath, 512) }
+                        value = withContext(Dispatchers.IO) { ImageUtils.decodeThumbnail(msg.imagePath, if (isUser) 512 else 768) }
                     }
                     if (bmp != null) {
+                        val artTitle = msg.text.lines().lastOrNull()?.substringBefore(" (")?.trim()?.take(40).orEmpty().ifEmpty { "Solace Painting" }
                         Spacer(Modifier.height(6.dp))
                         Image(
                             bitmap = bmp!!.asImageBitmap(),
-                            contentDescription = "Shared photo",
+                            contentDescription = if (isUser) "Shared photo" else artTitle,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(160.dp)
-                                .clip(RoundedCornerShape(8.dp)),
+                                .let { m -> if (isUser) m.height(160.dp) else m.aspectRatio(1f) }
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(1.dp, if (isUser) SolaceColors.Border else Color(0xFFA78BFA).copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                .clickable { onZoomDoodle(artTitle, bmp!!) },
                         )
+                        if (!isUser && !isSystem) {
+                            Spacer(Modifier.height(5.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Show $personaName",
+                                    color = SolaceColors.Emerald,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { onInspectPainting(msg.imagePath) },
+                                )
+                                Text(
+                                    text = "Save PNG",
+                                    color = SolaceColors.Cyan,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { onSaveDoodleGallery(artTitle, bmp!!) },
+                                )
+                                if (vaultLinked) {
+                                    Text(
+                                        text = "+ Obsidian",
+                                        color = Color(0xFFA78BFA),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clickable { onSaveDoodleVault(artTitle, bmp!!) },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (msg.text.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = msg.text,
-                        color = SolaceColors.Text,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                    )
+                    if (!isUser && !isSystem && hasDoodle) {
+                        for (seg in segments) {
+                            when (seg) {
+                                is MessageSegment.TextPart -> {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = seg.text,
+                                        color = SolaceColors.Text,
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
+                                    )
+                                }
+                                is MessageSegment.SketchingInProgress -> {
+                                    Spacer(Modifier.height(6.dp))
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xFF151924),
+                                        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = accent,
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Column {
+                                                Text(
+                                                    text = if (seg.title == "Sketching...") "$personaName is sketching..." else "Sketching: ${seg.title}",
+                                                    color = accent,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp,
+                                                )
+                                                Text(
+                                                    text = if (seg.shapeCount > 0) "${seg.shapeCount} strokes drawn..." else "Picking crayons...",
+                                                    color = SolaceColors.Muted,
+                                                    fontSize = 10.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                is MessageSegment.DoodlePart -> {
+                                    Spacer(Modifier.height(6.dp))
+                                    DoodleCard(
+                                        title = seg.title,
+                                        svgMarkup = seg.svgMarkup,
+                                        accent = accent,
+                                        vaultLinked = vaultLinked,
+                                        onZoom = onZoomDoodle,
+                                        onSaveGallery = onSaveDoodleGallery,
+                                        onSaveVault = onSaveDoodleVault,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = msg.text,
+                            color = SolaceColors.Text,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        )
+                    }
                 }
                 if (!isStreaming && !isSystem && msg.text.length >= 6) {
                     Row(
@@ -530,6 +857,108 @@ private fun ChatBubble(
                             color = SolaceColors.Muted,
                             fontSize = 10.sp,
                             modifier = Modifier.clickable { onPinMemory(msg.text.take(240)) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DoodleCard(
+    title: String,
+    svgMarkup: String,
+    accent: Color,
+    vaultLinked: Boolean,
+    onZoom: (title: String, bitmap: Bitmap) -> Unit,
+    onSaveGallery: (title: String, bitmap: Bitmap) -> Unit,
+    onSaveVault: (title: String, bitmap: Bitmap) -> Unit,
+) {
+    val renderResult by produceState<Result<Bitmap>?>(initialValue = null, svgMarkup) {
+        value = DoodleRenderer.renderSvgToBitmap(svgMarkup, targetWidthPx = 800)
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFF141822),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+    ) {
+        Column(modifier = Modifier.padding(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Sketchbook · $title",
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            when (val res = renderResult) {
+                null -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(170.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFFAF6EE)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = accent)
+                    }
+                }
+                else -> {
+                    val bmp = res.getOrNull()
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(1.dp, SolaceColors.Border, RoundedCornerShape(8.dp))
+                                .clickable { onZoom(title, bmp) },
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Zoom",
+                                color = SolaceColors.Muted,
+                                fontSize = 10.sp,
+                                modifier = Modifier.clickable { onZoom(title, bmp) },
+                            )
+                            Text(
+                                text = "Save PNG",
+                                color = SolaceColors.Cyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onSaveGallery(title, bmp) },
+                            )
+                            if (vaultLinked) {
+                                Text(
+                                    text = "+ Obsidian",
+                                    color = Color(0xFFA78BFA),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { onSaveVault(title, bmp) },
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Couldn't render that rough sketch (${res.exceptionOrNull()?.message?.take(60) ?: "SVG syntax"}). Ask her to redraw it!",
+                            color = SolaceColors.Amber,
+                            fontSize = 11.sp,
                         )
                     }
                 }
@@ -1177,6 +1606,7 @@ fun ModelHubScreen(
     voiceStatus: VoiceStatus,
     embedderStatus: EmbedderStatus,
     installedEmbedFileNames: Set<String>,
+    installedPaintFileNames: Set<String>,
     kokoroInstalled: Boolean,
     whisperInstalled: Boolean,
     preferredBackend: PreferredBackend,
@@ -1197,6 +1627,8 @@ fun ModelHubScreen(
     onLoadEmbedModel: (EmbedModelSpec) -> Unit,
     onUnloadEmbedModel: () -> Unit,
     onDeleteEmbedModel: (EmbedModelSpec) -> Unit,
+    onDownloadPaintModel: (PaintModelSpec) -> Unit,
+    onDeletePaintModel: (PaintModelSpec) -> Unit,
     onDownloadVoicePack: (VoicePackSpec) -> Unit,
     onLoadVoicePack: (VoicePackSpec) -> Unit,
     onDeleteVoicePack: (VoicePackSpec) -> Unit,
@@ -1488,6 +1920,52 @@ fun ModelHubScreen(
             }
         }
 
+        // Phase 3: On-Device Paint Easel (Offline Stable Diffusion GGUF via llmedge)
+        Text("On-Device Paint Easel (Offline Stable Diffusion)", color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        for (pm in ModelManager.PAINT_MODELS) {
+            val installed = pm.fileName in installedPaintFileNames
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = if (installed) SolaceColors.CardHi else SolaceColors.Card),
+                border = BorderStroke(1.dp, if (installed) Color(0xFFA78BFA) else if (pm.recommended) Color(0xFFA78BFA).copy(alpha = 0.45f) else SolaceColors.Border),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(pm.title, color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text(
+                            text = if (installed) "READY" else pm.approxSize,
+                            color = if (installed) Color(0xFFA78BFA) else SolaceColors.Amber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Text(pm.subtitle, color = SolaceColors.Muted, fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        if (!installed) {
+                            Button(
+                                onClick = { onDownloadPaintModel(pm) },
+                                enabled = downloadLabel == null,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA78BFA)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text("Download", color = SolaceColors.Bg, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            }
+                        } else {
+                            Text(
+                                text = "Tap 'Paint' in Chat to paint offline!",
+                                color = Color(0xFFA78BFA),
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f).align(Alignment.CenterVertically),
+                            )
+                            TextButton(onClick = { onDeletePaintModel(pm) }) {
+                                Text("Delete", color = SolaceColors.Crimson, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Phase 2: Offline Voice Packs (Kokoro-82M TTS + Whisper base.en STT)
         Text("Offline Voice Packs (Kokoro TTS + Whisper Ears)", color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 14.sp)
         for (vp in ModelManager.VOICE_PACKS) {
@@ -1554,8 +2032,8 @@ fun ModelHubScreen(
             border = BorderStroke(1.dp, SolaceColors.Border),
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Phase 3 Expansion Slots (Upcoming)", color = SolaceColors.Muted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Text("• Local Image Gen Worker (SD-Turbo / LCM ONNX, hot-swapped)", color = SolaceColors.Muted, fontSize = 11.sp)
+                Text("Phase 3 Expansion Slots", color = SolaceColors.Muted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text("• Offline Paint Easel (SD-Turbo / SD 1.5 GGUF, hot-swapped) — LIVE!", color = Color(0xFFA78BFA), fontSize = 11.sp)
                 Text("• Optional Tailscale Home-PC Heavy Escalation + Waystone WoW Telemetry", color = SolaceColors.Muted, fontSize = 11.sp)
             }
         }

@@ -11,8 +11,11 @@ Zero cloud subscriptions, zero black-box server memory, zero telemetry — runs 
   - **Whisper `base.en` INT8 STT:** 100% offline 16 kHz PCM speech-to-text (works in Airplane mode), with automatic fallback to native Android speech recognition before download.
 - **Live Obsidian Vault Long-Term Memory (`ObsidianVaultBridge` + `SemanticEmbedder`):**
   - Persistent Android Storage Access Framework (SAF) folder link to your Obsidian vault.
-  - **Hybrid Semantic + BM25 Reciprocal Rank Fusion (RRF):** Combines **EmbeddingGemma 270M** (`Google_Tensor_G5` AOT NPU dense vectors, cached on disk) with BM25 keyword/title matching to pull only the top 3 relevant note chunks per message — giving infinite memory without overflowing the 8K context window.
+  - **Hybrid Semantic + BM25 Reciprocal Rank Fusion (RRF):** Combines **EmbeddingGemma 270M** (GPU/CPU dense vectors, cached on disk) with BM25 keyword/title matching to pull only the top 3 relevant note chunks per message — giving infinite memory without overflowing the 8K context window.
   - **50/50 Self-Continuity Journaling:** 1-tap **`Journal` / `Distill`** writes balanced `### About the User` + `### About <Persona> (Self & Dynamic)` entries to `Solace/Journal/YYYY-MM-DD.md`.
+- **Sandbox Sketchpad & Offline Paint Easel (`Doodle` + `Paint`):**
+  - **`Doodle` Mode (0 MB extra RAM):** One-shot top-bar toggle for authentic notebook SVG sketches rendered inline on warm sketchbook paper (`androidsvg`), with real-time TTS XML filtering.
+  - **`Paint` Mode (`llmedge` / `stable-diffusion.cpp`):** One-shot top-bar toggle for 100% offline `512×512` diffusion paintings (**SD-Turbo Q8_0 · 4 steps** or **SD 1.5 Q8_0 · 16 steps**). Solace composes the art prompt & caption via Gemma 4, safely pauses Gemma to keep RAM clean, paints on multi-threaded ARMv9 CPU (bypassing PowerVR Vulkan hangs), reloads Gemma automatically, and supports **Fullscreen Zoom**, **Save PNG** (`Pictures/Solace/`), **+ Obsidian** (`Solace/Sketchbook/Sketchbook.md`), and **Show Solace** (feeds her own art back into Vision!).
 - **Recursive Growth ("Sleep Cycle"):**
   - Mark any reply **`Landed`** or **`Missed`** (`Solace/Feedback_Log.md`).
   - Run **`Reflect & Grow`** so Solace critiques her own recent journals & feedback and proposes an upgraded **`Solace/Playbook.md`** — gated behind an inline **Approve / Edit / Reject** review card (with automatic version archiving in `Solace/Playbook_History.md`).
@@ -29,7 +32,7 @@ Zero cloud subscriptions, zero black-box server memory, zero telemetry — runs 
    ./gradlew :app:assembleDebug
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
-3. Inside the app's **Models** tab, download **Gemma 4 E4B/E2B**, **EmbeddingGemma 270M (Tensor G5)**, **Kokoro-82M INT8**, and **Whisper `base.en` INT8**, then link your Obsidian folder in the **Memory** tab.
+3. Inside the app's **Models** tab, download **Gemma 4 E4B/E2B**, **EmbeddingGemma 270M (GPU/CPU)**, **SD-Turbo Q8_0 (4 Steps)**, **Kokoro-82M INT8**, and **Whisper `base.en` INT8**, then link your Obsidian folder in the **Memory** tab.
 
 ## Support
 Solace is 100% free and open source. If you enjoy building and running private on-device AI companions and want to support ongoing development:

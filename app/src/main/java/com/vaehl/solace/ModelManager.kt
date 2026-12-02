@@ -25,6 +25,19 @@ data class EmbedModelSpec(
     val downloadUrl: String,
 )
 
+data class PaintModelSpec(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val approxSize: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val defaultSteps: Int,
+    val defaultCfg: Float,
+    val defaultNegative: String,
+    val recommended: Boolean = false,
+)
+
 data class VoicePackSpec(
     val id: String,
     val title: String,
@@ -70,6 +83,33 @@ class ModelManager(private val context: Context) {
                 approxSize = "157 MB",
                 fileName = "embeddinggemma-2-text-270m.litertlm",
                 downloadUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
+            ),
+        )
+
+        val PAINT_MODELS = listOf(
+            PaintModelSpec(
+                id = "sd-turbo-q8",
+                title = "SD-Turbo Q8_0 (Fast · 4 Steps)",
+                subtitle = "Recommended for Pixel 10 Pro — crisp 512x512 offline paintings in just 4 steps",
+                approxSize = "2.02 GB",
+                fileName = "sd_turbo-f16-q8_0.gguf",
+                downloadUrl = "https://huggingface.co/Green-Sky/SD-Turbo-GGUF/resolve/main/sd_turbo-f16-q8_0.gguf",
+                defaultSteps = 4,
+                defaultCfg = 1.0f,
+                defaultNegative = "",
+                recommended = true,
+            ),
+            PaintModelSpec(
+                id = "sd15-q8",
+                title = "Stable Diffusion 1.5 Q8_0 (Classic · 16 Steps)",
+                subtitle = "Smallest painter pack — warm classic SD 1.5 painterly style (slower, 16 steps)",
+                approxSize = "1.76 GB",
+                fileName = "stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf",
+                downloadUrl = "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf",
+                defaultSteps = 16,
+                defaultCfg = 7.0f,
+                defaultNegative = "blurry, deformed, bad anatomy, low quality, watermark, text",
+                recommended = false,
             ),
         )
 
@@ -407,6 +447,104 @@ class ModelManager(private val context: Context) {
 
             if (dest.exists()) dest.delete()
             if (!part.renameTo(dest)) error("Failed to save embedding model")
+            dest
+        }
+    }
+
+    // ---- ON-DEVICE PAINTER MODELS (STABLE DIFFUSION GGUF VIA LLMEDGE) ----
+    fun getPaintModelsDir(): File {
+        val dir = File(getModelsDir(), "paint")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun getInstalledPaintModel(): Pair<File, PaintModelSpec>? {
+        val dir = getPaintModelsDir()
+        for (spec in PAINT_MODELS) {
+            val f = File(dir, spec.fileName)
+            if (f.exists() && f.isFile && f.length() > 100_000_000L) {
+                return f to spec
+            }
+        }
+        val anyGguf = dir.listFiles()?.firstOrNull {
+            it.isFile && (it.name.endsWith(".gguf", ignoreCase = true) || it.name.endsWith(".safetensors", ignoreCase = true)) && it.length() > 100_000_000L
+        } ?: return null
+        val fallbackSpec = if (anyGguf.name.contains("turbo", ignoreCase = true)) PAINT_MODELS.first() else PAINT_MODELS.last()
+        return anyGguf to fallbackSpec
+    }
+
+    fun isPaintModelInstalled(fileName: String): Boolean {
+        val f = File(getPaintModelsDir(), fileName)
+        return f.exists() && f.length() > 100_000_000L
+    }
+
+    fun deletePaintModel(fileName: String): Boolean {
+        return runCatching { File(getPaintModelsDir(), fileName).delete() }.getOrDefault(false)
+    }
+
+    suspend fun downloadPaintModel(
+        spec: PaintModelSpec,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dest = File(getPaintModelsDir(), spec.fileName)
+            val part = File(getPaintModelsDir(), "${spec.fileName}.part")
+
+            var currentUrl = spec.downloadUrl
+            var redirects = 0
+            var conn: HttpURLConnection
+            while (true) {
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 20_000
+                    readTimeout = 45_000
+                    setRequestProperty("User-Agent", "Solace-Android/0.5")
+                }
+                val code = conn.responseCode
+                if (code in 301..308 && redirects < 6) {
+                    val loc = conn.getHeaderField("Location") ?: error("Redirect missing Location")
+                    conn.disconnect()
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                } else if (code in 200..299) {
+                    break
+                } else {
+                    conn.disconnect()
+                    error("HTTP $code downloading ${spec.title}")
+                }
+            }
+
+            try {
+                val totalBytes = conn.contentLengthLong
+                conn.inputStream.use { input ->
+                    FileOutputStream(part).use { output ->
+                        val buf = ByteArray(256 * 1024)
+                        var copied = 0L
+                        var lastReport = 0L
+                        while (isActive) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            copied += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= 150L) {
+                                onProgress(copied, totalBytes)
+                                lastReport = now
+                            }
+                        }
+                        if (!isActive) {
+                            part.delete()
+                            error("Download cancelled")
+                        }
+                        onProgress(copied, totalBytes)
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            if (dest.exists()) dest.delete()
+            if (!part.renameTo(dest)) error("Failed to save painter model")
             dest
         }
     }

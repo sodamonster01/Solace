@@ -44,6 +44,12 @@ data class StreamEvent(
     val tokPerSec: Float = 0f,
 )
 
+data class PaintComposition(
+    val artPrompt: String,
+    val title: String,
+    val caption: String,
+)
+
 class SolaceEngine(private val context: Context) {
 
     private val mutex = Mutex()
@@ -191,6 +197,7 @@ class SolaceEngine(private val context: Context) {
         imageFilePath: String? = null,
         recentHistory: List<ChatMessage> = emptyList(),
         vaultContext: String? = null,
+        doodleMode: Boolean = false,
     ): Flow<StreamEvent> = flow {
         val parts = mutableListOf<Content>()
         if (!imageFilePath.isNullOrBlank()) {
@@ -202,11 +209,33 @@ class SolaceEngine(private val context: Context) {
                 parts.add(Content.ImageFile(imgFile.absolutePath))
             }
         }
-        val basePrompt = userText.trim().ifEmpty { "Describe what you see in this image." }
-        val promptText = if (!vaultContext.isNullOrBlank()) {
-            "[Relevant Obsidian Vault Notes — use naturally if helpful, do not quote raw brackets]\n$vaultContext\n\n[User Message]\n$basePrompt"
-        } else {
-            basePrompt
+        val basePrompt = userText.trim().ifEmpty {
+            if (doodleMode) "Draw a fun little doodle!" else "Describe what you see in this image."
+        }
+        val promptText = buildString {
+            if (!vaultContext.isNullOrBlank()) {
+                append("[Relevant Obsidian Vault Notes — use naturally if helpful, do not quote raw brackets]\n")
+                append(vaultContext).append("\n\n")
+            }
+            if (doodleMode) {
+                append(
+                    """
+                    [Doodle Mode Active — Draw a sketch for this request]
+                    Reply with a short warm comment AND include ONE valid SVG doodle wrapped like this:
+                    <doodle title="Short Title">
+                    <svg viewBox="0 0 400 300" xmlns="http://www.w3.org/2000/svg">
+                      <rect width="400" height="300" fill="#FAF6EE"/>
+                      <!-- layered shapes: circle, ellipse, rect, path, polygon, line -->
+                    </svg>
+                    </doodle>
+                    Use http://www.w3.org/2000/svg, self-close empty tags with />, and draw several clear shapes inside the 400x300 canvas.
+                    """.trimIndent()
+                ).append("\n\n")
+            }
+            if (!vaultContext.isNullOrBlank() || doodleMode) {
+                append("[User Message]\n")
+            }
+            append(basePrompt)
         }
         parts.add(Content.Text(promptText))
         val payload = Contents.of(parts)
@@ -221,7 +250,7 @@ class SolaceEngine(private val context: Context) {
                         .filter { it.role == "user" || it.role == "assistant" }
                         .takeLast(6)
                         .mapNotNull { m ->
-                            val t = m.text.trim()
+                            val t = DoodleParser.summarizeDoodlesForContext(m.text).trim()
                             if (t.isEmpty()) null
                             else if (m.role == "user") Message.user(t.take(600))
                             else Message.model(t.take(600))
@@ -312,7 +341,8 @@ class SolaceEngine(private val context: Context) {
         val transcript = buildString {
             for (m in relevant) {
                 val who = if (m.role == "user") "User" else personaName
-                append(who).append(": ").append(m.text.replace('\n', ' ').take(320)).append('\n')
+                val clean = DoodleParser.summarizeDoodlesForContext(m.text).replace('\n', ' ').take(320)
+                append(who).append(": ").append(clean).append('\n')
             }
         }
 
@@ -397,6 +427,56 @@ class SolaceEngine(private val context: Context) {
                 if (res.isEmpty()) error("Reflection returned empty proposal.")
                 res
             }
+        }
+    }
+
+    suspend fun composePaintPrompt(
+        persona: Persona,
+        userRequest: String,
+        coreMemory: String = "",
+    ): PaintComposition = withContext(Dispatchers.IO) {
+        val fallback = PaintComposition(
+            artPrompt = "$userRequest, warm painterly storybook illustration, soft natural lighting, rich detail",
+            title = userRequest.trim().take(32).ifEmpty { "Sandbox Painting" },
+            caption = "Here's what I painted for you!",
+        )
+        mutex.withLock {
+            val eng = engine ?: return@withContext fallback
+            runCatching {
+                val cfg = ConversationConfig(
+                    systemInstruction = Contents.of(
+                        "You are ${persona.name}. The user wants you to paint a picture using your on-device Stable Diffusion easel. " +
+                            "Output EXACTLY 3 lines and nothing else:\n" +
+                            "TITLE: short 2-4 word artwork title\n" +
+                            "PROMPT: rich, vivid visual image generation prompt in English (subject, lighting, style, colors, composition; under 40 words; no quotes)\n" +
+                            "CAPTION: one short warm sentence in your own voice presenting the painting to the user."
+                    ),
+                    samplerConfig = SamplerConfig(topK = 36, topP = 0.9, temperature = 0.65),
+                )
+                val ctx = if (coreMemory.isNotBlank()) "Memory context:\n${coreMemory.take(500)}\n\n" else ""
+                val out = StringBuilder()
+                eng.createConversation(cfg).use { conv ->
+                    conv.sendMessageAsync(Contents.of("${ctx}User painting request: $userRequest")).collect { msg ->
+                        out.append(extractText(msg))
+                    }
+                }
+                val raw = out.toString().trim()
+                var title = fallback.title
+                var artPrompt = fallback.artPrompt
+                var caption = fallback.caption
+                for (line in raw.lines()) {
+                    val t = line.trim()
+                    when {
+                        t.startsWith("TITLE:", ignoreCase = true) ->
+                            title = t.substringAfter(':').trim().trim('"', '*').take(40).ifEmpty { title }
+                        t.startsWith("PROMPT:", ignoreCase = true) ->
+                            artPrompt = t.substringAfter(':').trim().trim('"').take(260).ifEmpty { artPrompt }
+                        t.startsWith("CAPTION:", ignoreCase = true) ->
+                            caption = t.substringAfter(':').trim().trim('"').take(220).ifEmpty { caption }
+                    }
+                }
+                PaintComposition(artPrompt = artPrompt, title = title, caption = caption)
+            }.getOrDefault(fallback)
         }
     }
 

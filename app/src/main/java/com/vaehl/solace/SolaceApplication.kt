@@ -22,6 +22,9 @@ class SolaceApplication : Application() {
     lateinit var embedder: SemanticEmbedder
         private set
 
+    lateinit var paintEngine: PaintEngine
+        private set
+
     override fun onCreate() {
         super.onCreate()
         db = SolaceDatabase(applicationContext)
@@ -30,5 +33,6 @@ class SolaceApplication : Application() {
         voice = VoiceEngine(applicationContext)
         vault = ObsidianVaultBridge(applicationContext)
         embedder = SemanticEmbedder(applicationContext)
+        paintEngine = PaintEngine(applicationContext)
     }
 }

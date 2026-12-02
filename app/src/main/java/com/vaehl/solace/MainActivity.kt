@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -94,6 +95,7 @@ class MainActivity : ComponentActivity() {
                     voice = app.voice,
                     vault = app.vault,
                     embedder = app.embedder,
+                    paintEngine = app.paintEngine,
                 )
             }
         }
@@ -109,6 +111,7 @@ private fun SolaceAppRoot(
     voice: VoiceEngine,
     vault: ObsidianVaultBridge,
     embedder: SemanticEmbedder,
+    paintEngine: PaintEngine,
 ) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -131,6 +134,9 @@ private fun SolaceAppRoot(
     var installedEmbedNames by remember {
         mutableStateOf(ModelManager.EMBED_MODELS.filter { modelManager.isEmbedModelInstalled(it.fileName) }.map { it.fileName }.toSet())
     }
+    var installedPaintNames by remember {
+        mutableStateOf(ModelManager.PAINT_MODELS.filter { modelManager.isPaintModelInstalled(it.fileName) }.map { it.fileName }.toSet())
+    }
     var embedderStatus by remember { mutableStateOf(embedder.currentStatus()) }
     var kokoroInstalled by remember { mutableStateOf(modelManager.isVoicePackInstalled("kokoro")) }
     var whisperInstalled by remember { mutableStateOf(modelManager.isVoicePackInstalled("whisper")) }
@@ -139,6 +145,9 @@ private fun SolaceAppRoot(
     var voiceStatus by remember { mutableStateOf(voice.currentStatus()) }
     var micLevel by remember { mutableFloatStateOf(0f) }
     var autoSpeak by rememberSaveable { mutableStateOf(true) }
+    var doodleMode by rememberSaveable { mutableStateOf(false) }
+    var paintMode by rememberSaveable { mutableStateOf(false) }
+    var paintingStage by remember { mutableStateOf<String?>(null) }
     var preferredBackend by remember { mutableStateOf(PreferredBackend.AUTO) }
 
     var streamingText by remember { mutableStateOf<String?>(null) }
@@ -229,9 +238,115 @@ private fun SolaceAppRoot(
         }
     }
 
-    fun sendPrompt(prompt: String) {
+    fun runPaintFlow(prompt: String) {
+        val installedPaint = modelManager.getInstalledPaintModel()
+        if (installedPaint == null) {
+            scope.launch { snackbar.showSnackbar("Download SD-Turbo in Models to unlock offline Paint mode!") }
+            activeTab = SolaceTab.MODELS
+            return
+        }
+        val (paintFile, paintSpec) = installedPaint
+        val cleanPrompt = prompt.trim().ifEmpty { "a cozy painting from your imagination" }
+        val userMsg = ChatMessage(
+            personaId = activePersona.id,
+            role = "user",
+            text = cleanPrompt,
+        )
+        val newId = db.insertMessage(userMsg)
+        messages = messages + userMsg.copy(id = newId)
+
+        voice.stopSpeaking()
+        streamingText = null
+        genJob?.cancel()
+        genJob = scope.launch {
+            val prevModelPath = engineStatus.modelPath
+            val prevVision = engineStatus.visionEnabled
+            val wasEngineLoaded = engineStatus.loaded
+            try {
+                paintingStage = "${activePersona.name} is composing the scene..."
+                val comp = if (wasEngineLoaded) {
+                    engine.composePaintPrompt(
+                        persona = activePersona,
+                        userRequest = cleanPrompt,
+                        coreMemory = vault.getCoreMemoryText(),
+                    )
+                } else {
+                    PaintComposition(
+                        artPrompt = "$cleanPrompt, rich warm painterly illustration, soft natural lighting",
+                        title = cleanPrompt.take(32),
+                        caption = "Here's what I painted for you!",
+                    )
+                }
+
+                if (wasEngineLoaded) {
+                    paintingStage = "Making room on GPU (pausing Gemma)..."
+                    engine.unload()
+                    engineStatus = engine.currentStatus()
+                }
+
+                val paintRes = paintEngine.paint(
+                    modelFile = paintFile,
+                    spec = paintSpec,
+                    prompt = comp.artPrompt,
+                    onStage = { st -> scope.launch(Dispatchers.Main) { paintingStage = st } },
+                )
+
+                paintRes.onSuccess { pr ->
+                    val sec = String.format(Locale.US, "%.1fs", pr.latencyMs / 1000f)
+                    val replyText = "${comp.caption}\n\n${comp.title} (${pr.steps} steps · $sec · ${pr.backendLabel})"
+                    val botMsg = ChatMessage(
+                        personaId = activePersona.id,
+                        role = "assistant",
+                        text = replyText,
+                        imagePath = pr.file.absolutePath,
+                        latencyMs = pr.latencyMs,
+                    )
+                    val bid = db.insertMessage(botMsg)
+                    messages = messages + botMsg.copy(id = bid)
+                    if (autoSpeak && voice.currentStatus().ttsLoaded && comp.caption.isNotBlank()) {
+                        voice.speakFresh(comp.caption, activePersona.voiceId)
+                    }
+                }.onFailure { err ->
+                    val errMsg = ChatMessage(
+                        personaId = activePersona.id,
+                        role = "system",
+                        text = "Paint error: ${err.message ?: err.javaClass.simpleName}",
+                    )
+                    val eid = db.insertMessage(errMsg)
+                    messages = messages + errMsg.copy(id = eid)
+                }
+            } catch (_: CancellationException) {
+                // User cancelled paint
+            } finally {
+                paintingStage = null
+                if (wasEngineLoaded && !prevModelPath.isNullOrBlank()) {
+                    val prevFile = File(prevModelPath)
+                    if (prevFile.exists()) {
+                        engineStatus = engineStatus.copy(loading = true, error = null)
+                        val reloadRes = engine.loadModel(prevFile, preferredBackend, enableVision = prevVision)
+                        engineStatus = reloadRes.getOrElse { err ->
+                            EngineStatus(loaded = false, loading = false, error = err.message ?: "Reload failed")
+                        }
+                    }
+                }
+                ramInfo = modelManager.getDeviceRamInfo()
+            }
+        }
+    }
+
+    fun sendPrompt(prompt: String, forceDoodle: Boolean = false) {
+        if (paintMode && !forceDoodle) {
+            paintMode = false
+            doodleMode = false
+            pendingImagePath = null
+            runPaintFlow(prompt)
+            return
+        }
         val imgPath = pendingImagePath
         pendingImagePath = null
+        val useDoodle = doodleMode || forceDoodle
+        doodleMode = false
+        paintMode = false
         val userMsg = ChatMessage(
             personaId = activePersona.id,
             role = "user",
@@ -281,10 +396,13 @@ private fun SolaceAppRoot(
                     imageFilePath = imgPath,
                     recentHistory = recentSnapshot,
                     vaultContext = vaultCtx,
+                    doodleMode = useDoodle,
                 ).collect { ev ->
                     streamingText = ev.fullText
                     if (shouldSpeak && !ev.done) {
-                        val pending = ev.fullText.substring(spokenOffset)
+                        val cleanSpoken = DoodleParser.stripDoodlesForSpeech(ev.fullText, isStreaming = true)
+                        if (spokenOffset > cleanSpoken.length) spokenOffset = cleanSpoken.length
+                        val pending = cleanSpoken.substring(spokenOffset)
                         val match = Regex("[.!?](?:\\s+|\$)|\\n").find(pending)
                         if (match != null) {
                             val endPos = match.range.last + 1
@@ -301,10 +419,14 @@ private fun SolaceAppRoot(
                         finalReply = ev.fullText
                         finalLat = ev.latencyMs
                         finalTps = ev.tokPerSec
-                        if (shouldSpeak && spokenOffset < ev.fullText.length) {
-                            val tail = ev.fullText.substring(spokenOffset).trim()
-                            if (tail.isNotEmpty()) {
-                                voice.enqueueSpeech(tail, activePersona.voiceId)
+                        if (shouldSpeak) {
+                            val cleanFinal = DoodleParser.stripDoodlesForSpeech(ev.fullText, isStreaming = false)
+                            if (spokenOffset > cleanFinal.length) spokenOffset = cleanFinal.length
+                            if (spokenOffset < cleanFinal.length) {
+                                val tail = cleanFinal.substring(spokenOffset).trim()
+                                if (tail.isNotEmpty()) {
+                                    voice.enqueueSpeech(tail, activePersona.voiceId)
+                                }
                             }
                         }
                     }
@@ -458,81 +580,146 @@ private fun SolaceAppRoot(
                 color = SolaceColors.Card,
                 border = BorderStroke(1.dp, SolaceColors.Border),
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(accent.copy(alpha = 0.2f))
-                            .border(1.5.dp, accent, CircleShape),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(activePersona.name.take(1).uppercase(), color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(activePersona.name, color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        val voiceTag = buildString {
-                            if (vaultStatus.linked) append(" · Vault(${vaultStatus.noteCount})")
-                            if (embedderStatus.loaded) append(" · Semantic")
-                            if (voiceStatus.ttsLoaded) append(" · Kokoro")
-                            if (voiceStatus.sttLoaded) append(" · Whisper")
-                        }
-                        Text(
-                            text = if (engineStatus.loaded) {
-                                "${engineStatus.activeBackend}" + (if (engineStatus.visionEnabled) " · Vision" else "") + voiceTag
-                            } else if (engineStatus.loading) {
-                                "Loading model..."
-                            } else {
-                                "Offline · Tap Models to load Gemma"
-                            },
-                            color = if (engineStatus.loaded) SolaceColors.Emerald else SolaceColors.Amber,
-                            fontSize = 10.sp,
-                            modifier = Modifier.clickable { activeTab = SolaceTab.MODELS },
-                        )
-                    }
-                    if (voiceStatus.ttsLoaded) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (autoSpeak) SolaceColors.Emerald.copy(alpha = 0.18f) else SolaceColors.Bg,
-                            border = BorderStroke(1.dp, if (autoSpeak) SolaceColors.Emerald else SolaceColors.Border),
-                            modifier = Modifier.clickable {
-                                autoSpeak = !autoSpeak
-                                if (!autoSpeak) voice.stopSpeaking()
-                            },
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(accent.copy(alpha = 0.2f))
+                                .border(1.5.dp, accent, CircleShape),
+                            contentAlignment = Alignment.Center,
                         ) {
+                            Text(activePersona.name.take(1).uppercase(), color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(activePersona.name, color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            val voiceTag = buildString {
+                                if (vaultStatus.linked) append(" · Vault(${vaultStatus.noteCount})")
+                                if (embedderStatus.loaded) append(" · Semantic")
+                                if (voiceStatus.ttsLoaded) append(" · Kokoro")
+                                if (voiceStatus.sttLoaded) append(" · Whisper")
+                            }
                             Text(
-                                text = if (autoSpeak) "Voice ON" else "Muted",
-                                color = if (autoSpeak) SolaceColors.Emerald else SolaceColors.Muted,
+                                text = if (engineStatus.loaded) {
+                                    "${engineStatus.activeBackend}" + (if (engineStatus.visionEnabled) " · Vision" else "") + voiceTag
+                                } else if (engineStatus.loading) {
+                                    "Loading model..."
+                                } else {
+                                    "Offline · Tap Models to load Gemma"
+                                },
+                                color = if (engineStatus.loaded) SolaceColors.Emerald else SolaceColors.Amber,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.clickable { activeTab = SolaceTab.MODELS },
                             )
                         }
                     }
-                    if (activeTab == SolaceTab.CHAT && vaultStatus.linked && messages.isNotEmpty()) {
-                        TextButton(
-                            onClick = { distillActiveChatToVault() },
-                            enabled = !isDistilling && engineStatus.loaded,
+
+                    if (activeTab == SolaceTab.CHAT || voiceStatus.ttsLoaded) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(if (isDistilling) "..." else "Journal", color = Color(0xFFA78BFA), fontSize = 11.sp)
-                        }
-                    }
-                    if (activeTab == SolaceTab.CHAT && messages.isNotEmpty()) {
-                        TextButton(onClick = {
-                            genJob?.cancel()
-                            voice.stopSpeaking()
-                            streamingText = null
-                            db.clearMessages(activePersona.id)
-                            messages = emptyList()
-                            scope.launch { engine.resetConversation() }
-                        }) {
-                            Text("Clear", color = SolaceColors.Muted, fontSize = 11.sp)
+                            if (activeTab == SolaceTab.CHAT) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (doodleMode) SolaceColors.Amber.copy(alpha = 0.22f) else SolaceColors.Bg,
+                                    border = BorderStroke(1.dp, if (doodleMode) SolaceColors.Amber else SolaceColors.Border),
+                                    modifier = Modifier.clickable {
+                                        doodleMode = !doodleMode
+                                        if (doodleMode) paintMode = false
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (doodleMode) "Doodle ON" else "Doodle",
+                                        color = if (doodleMode) SolaceColors.Amber else SolaceColors.Muted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (paintMode) Color(0xFFA78BFA).copy(alpha = 0.22f) else SolaceColors.Bg,
+                                    border = BorderStroke(1.dp, if (paintMode) Color(0xFFA78BFA) else SolaceColors.Border),
+                                    modifier = Modifier.clickable {
+                                        if (!paintMode && modelManager.getInstalledPaintModel() == null) {
+                                            scope.launch { snackbar.showSnackbar("Download SD-Turbo in Models to unlock offline Paint!") }
+                                            activeTab = SolaceTab.MODELS
+                                        } else {
+                                            paintMode = !paintMode
+                                            if (paintMode) doodleMode = false
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (paintMode) "Paint ON" else "Paint",
+                                        color = if (paintMode) Color(0xFFA78BFA) else SolaceColors.Muted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            if (voiceStatus.ttsLoaded) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (autoSpeak) SolaceColors.Emerald.copy(alpha = 0.18f) else SolaceColors.Bg,
+                                    border = BorderStroke(1.dp, if (autoSpeak) SolaceColors.Emerald else SolaceColors.Border),
+                                    modifier = Modifier.clickable {
+                                        autoSpeak = !autoSpeak
+                                        if (!autoSpeak) voice.stopSpeaking()
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (autoSpeak) "Voice ON" else "Muted",
+                                        color = if (autoSpeak) SolaceColors.Emerald else SolaceColors.Muted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            if (activeTab == SolaceTab.CHAT && vaultStatus.linked && messages.isNotEmpty()) {
+                                Text(
+                                    text = if (isDistilling) "Saving..." else "Journal",
+                                    color = if (!isDistilling && engineStatus.loaded) Color(0xFFA78BFA) else SolaceColors.Muted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clickable(enabled = !isDistilling && engineStatus.loaded) { distillActiveChatToVault() }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
+                            if (activeTab == SolaceTab.CHAT && messages.isNotEmpty()) {
+                                Text(
+                                    text = "Clear",
+                                    color = SolaceColors.Muted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier
+                                        .clickable {
+                                            genJob?.cancel()
+                                            voice.stopSpeaking()
+                                            streamingText = null
+                                            doodleMode = false
+                                            db.clearMessages(activePersona.id)
+                                            messages = emptyList()
+                                            scope.launch { engine.resetConversation() }
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -563,6 +750,7 @@ private fun SolaceAppRoot(
                                     if (tab == SolaceTab.MODELS) {
                                         ramInfo = modelManager.getDeviceRamInfo()
                                         installedModels = modelManager.listInstalledModels()
+                                        installedPaintNames = ModelManager.PAINT_MODELS.filter { modelManager.isPaintModelInstalled(it.fileName) }.map { it.fileName }.toSet()
                                         kokoroInstalled = modelManager.isVoicePackInstalled("kokoro")
                                         whisperInstalled = modelManager.isVoicePackInstalled("whisper")
                                     }
@@ -600,8 +788,19 @@ private fun SolaceAppRoot(
                     voiceStatus = voiceStatus,
                     micLevel = micLevel,
                     pendingImagePath = pendingImagePath,
+                    doodleMode = doodleMode,
+                    paintMode = paintMode,
+                    paintingStage = paintingStage,
+                    onCancelDoodleMode = { doodleMode = false },
+                    onCancelPaintMode = { paintMode = false },
+                    onInspectPainting = { path ->
+                        pendingImagePath = path
+                        scope.launch { snackbar.showSnackbar("Attached painting — ask ${activePersona.name} what she thinks!") }
+                    },
                     onSend = { prompt -> sendPrompt(prompt) },
+                    onSendDoodle = { prompt -> sendPrompt(prompt, forceDoodle = true) },
                     onStop = {
+                        paintEngine.cancelActive()
                         genJob?.cancel()
                         voice.stopSpeaking()
                     },
@@ -638,14 +837,40 @@ private fun SolaceAppRoot(
                         }
                     },
                     onStopSpeaking = { voice.stopSpeaking() },
-                    onSpeakMessage = { txt -> voice.speakFresh(txt, activePersona.voiceId) },
+                    onSpeakMessage = { txt ->
+                        val clean = DoodleParser.stripDoodlesForSpeech(txt, isStreaming = false)
+                        if (clean.isNotBlank()) voice.speakFresh(clean, activePersona.voiceId)
+                    },
+                    vaultLinked = vaultStatus.linked,
+                    onSaveDoodleGallery = { title, bmp ->
+                        scope.launch {
+                            val res = DoodleRenderer.saveToGallery(activity, title, bmp)
+                            res.onSuccess { loc ->
+                                snackbar.showSnackbar("Saved sketch to Gallery ($loc)")
+                            }.onFailure { err ->
+                                snackbar.showSnackbar("Gallery save failed: ${err.message}")
+                            }
+                        }
+                    },
+                    onSaveDoodleVault = { title, bmp ->
+                        scope.launch {
+                            val bytes = withContext(Dispatchers.Default) { DoodleRenderer.encodePngBytes(bmp) }
+                            val res = vault.saveDoodleToVault(activePersona.name, title, bytes)
+                            res.onSuccess { relPath ->
+                                snackbar.showSnackbar("Archived sketch to Obsidian ($relPath)")
+                            }.onFailure { err ->
+                                snackbar.showSnackbar("Obsidian sketch save failed: ${err.message}")
+                            }
+                        }
+                    },
                     ratedMessages = ratedMessages,
                     onRateMessage = { msgId, landed, txt ->
+                        val clean = DoodleParser.summarizeDoodlesForContext(txt)
                         ratedMessages = ratedMessages + (msgId to landed)
-                        db.addFeedback(activePersona.id, if (landed) 1 else -1, txt)
+                        db.addFeedback(activePersona.id, if (landed) 1 else -1, clean)
                         feedbackList = db.listRecentFeedback(activePersona.id)
                         scope.launch {
-                            vault.appendFeedbackLog(activePersona.name, landed, txt)
+                            vault.appendFeedbackLog(activePersona.name, landed, clean)
                             snackbar.showSnackbar(
                                 if (landed) "Marked Landed -> logged for Sleep Cycle" else "Marked Missed -> Solace will adjust in Sleep Cycle"
                             )
@@ -667,10 +892,11 @@ private fun SolaceAppRoot(
                     },
                     onClearPendingImage = { pendingImagePath = null },
                     onPinMemory = { snippet ->
-                        db.addMemory("Notes", snippet, pinned = true)
+                        val clean = DoodleParser.summarizeDoodlesForContext(snippet).take(240)
+                        db.addMemory("Notes", clean, pinned = true)
                         memories = db.listMemories()
                         scope.launch {
-                            val synced = vault.appendToCoreMemory("Notes", snippet)
+                            val synced = vault.appendToCoreMemory("Notes", clean)
                             snackbar.showSnackbar(if (synced) "Pinned to Memory + Obsidian Core_Memory.md" else "Pinned to Memory Vault")
                         }
                     },
@@ -824,6 +1050,7 @@ private fun SolaceAppRoot(
                     voiceStatus = voiceStatus,
                     embedderStatus = embedderStatus,
                     installedEmbedFileNames = installedEmbedNames,
+                    installedPaintFileNames = installedPaintNames,
                     kokoroInstalled = kokoroInstalled,
                     whisperInstalled = whisperInstalled,
                     preferredBackend = preferredBackend,
@@ -968,6 +1195,35 @@ private fun SolaceAppRoot(
                             installedEmbedNames = ModelManager.EMBED_MODELS.filter { modelManager.isEmbedModelInstalled(it.fileName) }.map { it.fileName }.toSet()
                             ramInfo = modelManager.getDeviceRamInfo()
                         }
+                    },
+                    onDownloadPaintModel = { spec ->
+                        downloadJob?.cancel()
+                        downloadLabel = "Downloading ${spec.title}..."
+                        downloadProgress = 0f
+                        downloadDetail = "Connecting to Hugging Face..."
+                        downloadJob = scope.launch {
+                            val res = modelManager.downloadPaintModel(spec) { dl, total ->
+                                downloadProgress = if (total > 0L) dl.toFloat() / total.toFloat() else null
+                                downloadDetail = if (total > 0L) "${formatBytes(dl)} / ${formatBytes(total)}" else formatBytes(dl)
+                            }
+                            downloadLabel = null
+                            downloadProgress = null
+                            downloadDetail = null
+                            res.onSuccess {
+                                installedPaintNames = ModelManager.PAINT_MODELS.filter { modelManager.isPaintModelInstalled(it.fileName) }.map { it.fileName }.toSet()
+                                snackbar.showSnackbar("${spec.title} ready! Tap Paint in Chat to use it.")
+                            }.onFailure { e ->
+                                if (e !is CancellationException) {
+                                    snackbar.showSnackbar(e.message ?: "Painter download failed")
+                                }
+                            }
+                        }
+                    },
+                    onDeletePaintModel = { spec ->
+                        modelManager.deletePaintModel(spec.fileName)
+                        installedPaintNames = ModelManager.PAINT_MODELS.filter { modelManager.isPaintModelInstalled(it.fileName) }.map { it.fileName }.toSet()
+                        if (installedPaintNames.isEmpty()) paintMode = false
+                        ramInfo = modelManager.getDeviceRamInfo()
                     },
                     onDownloadVoicePack = { vp ->
                         downloadJob?.cancel()

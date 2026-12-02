@@ -11,10 +11,10 @@ android {
 
     defaultConfig {
         applicationId = "com.vaehl.solace"
-        minSdk = 26
+        minSdk = 30
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.5.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -30,6 +30,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts += listOf("**/libc++_shared.so")
         }
     }
 }
@@ -46,4 +47,10 @@ dependencies {
     implementation(libs.litertlm.android)
     implementation(files("libs/sherpa-onnx-1.13.8.aar"))
     implementation("org.apache.commons:commons-compress:1.27.1")
+    implementation("com.caverock:androidsvg-aar:1.4")
+    implementation("io.github.aatricks:llmedge:0.4.7.2") {
+        exclude(group = "com.microsoft.onnxruntime")
+        exclude(group = "com.google.mlkit")
+        exclude(group = "com.google.android.gms")
+    }
 }
