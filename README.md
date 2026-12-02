@@ -16,6 +16,9 @@ Zero cloud subscriptions, zero black-box server memory, zero telemetry — runs 
 - **Sandbox Sketchpad & Offline Paint Easel (`Doodle` + `Paint`):**
   - **`Doodle` Mode (0 MB extra RAM):** One-shot top-bar toggle for authentic notebook SVG sketches rendered inline on warm sketchbook paper (`androidsvg`), with real-time TTS XML filtering.
   - **`Paint` Mode (`llmedge` / `stable-diffusion.cpp`):** One-shot top-bar toggle for 100% offline `512×512` diffusion paintings (**SD-Turbo Q8_0 · 4 steps** or **SD 1.5 Q8_0 · 16 steps**). Solace composes the art prompt & caption via Gemma 4, safely pauses Gemma to keep RAM clean, paints on multi-threaded ARMv9 CPU (bypassing PowerVR Vulkan hangs), reloads Gemma automatically, and supports **Fullscreen Zoom**, **Save PNG** (`Pictures/Solace/`), **+ Obsidian** (`Solace/Sketchbook/Sketchbook.md`), and **Show Solace** (feeds her own art back into Vision!).
+- **World Brain (Offline Knowledge Packs + One-Shot Live `Web`):**
+  - **Offline SQLite FTS5 Knowledge Packs (`0 MB` extra RAM, `< 5 ms` search):** Drop compact `.db` packs into `files/knowledge/` (or build custom packs with `tools/build_knowledge_pack.py`) for instant offline BM25 + EmbeddingGemma re-ranked recall across Philosophy, Psychology, Geopolitics, Documentaries, Gaming, and Dev/AI.
+  - **One-Shot `Web` Toggle:** Air-gapped by default; tap **`Web`** for a single turn to ground answers in live **Google News RSS + Wikipedia API + Hacker News** with today's real date, then automatically snap back to offline mode.
 - **Recursive Growth ("Sleep Cycle"):**
   - Mark any reply **`Landed`** or **`Missed`** (`Solace/Feedback_Log.md`).
   - Run **`Reflect & Grow`** so Solace critiques her own recent journals & feedback and proposes an upgraded **`Solace/Playbook.md`** — gated behind an inline **Approve / Edit / Reject** review card (with automatic version archiving in `Solace/Playbook_History.md`).

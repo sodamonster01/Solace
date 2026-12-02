@@ -96,6 +96,8 @@ class MainActivity : ComponentActivity() {
                     vault = app.vault,
                     embedder = app.embedder,
                     paintEngine = app.paintEngine,
+                    webSearch = app.webSearch,
+                    knowledgeBase = app.knowledgeBase,
                 )
             }
         }
@@ -112,6 +114,8 @@ private fun SolaceAppRoot(
     vault: ObsidianVaultBridge,
     embedder: SemanticEmbedder,
     paintEngine: PaintEngine,
+    webSearch: WebSearchEngine,
+    knowledgeBase: KnowledgeBase,
 ) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -147,7 +151,10 @@ private fun SolaceAppRoot(
     var autoSpeak by rememberSaveable { mutableStateOf(true) }
     var doodleMode by rememberSaveable { mutableStateOf(false) }
     var paintMode by rememberSaveable { mutableStateOf(false) }
+    var webMode by rememberSaveable { mutableStateOf(false) }
     var paintingStage by remember { mutableStateOf<String?>(null) }
+    var webLookupLabel by remember { mutableStateOf<String?>(null) }
+    var knowledgePacks by remember { mutableStateOf<List<KnowledgePackInfo>>(emptyList()) }
     var preferredBackend by remember { mutableStateOf(PreferredBackend.AUTO) }
 
     var streamingText by remember { mutableStateOf<String?>(null) }
@@ -207,6 +214,7 @@ private fun SolaceAppRoot(
             vaultStatus = vault.currentStatus()
             activePlaybook = vault.getPlaybookText()
         }
+        knowledgePacks = knowledgeBase.listPacks()
         ramInfo = modelManager.getDeviceRamInfo()
     }
 
@@ -338,6 +346,7 @@ private fun SolaceAppRoot(
         if (paintMode && !forceDoodle) {
             paintMode = false
             doodleMode = false
+            webMode = false
             pendingImagePath = null
             runPaintFlow(prompt)
             return
@@ -345,8 +354,10 @@ private fun SolaceAppRoot(
         val imgPath = pendingImagePath
         pendingImagePath = null
         val useDoodle = doodleMode || forceDoodle
+        val useWeb = webMode && !useDoodle
         doodleMode = false
         paintMode = false
+        webMode = false
         val userMsg = ChatMessage(
             personaId = activePersona.id,
             role = "user",
@@ -383,6 +394,26 @@ private fun SolaceAppRoot(
             val vaultCtx = if (recallHits.isNotEmpty()) {
                 recallHits.joinToString("\n") { h -> "- [${h.notePath} / ${h.heading}]: ${h.snippet}" }
             } else null
+
+            val worldParts = mutableListOf<String>()
+            if (useWeb && prompt.isNotBlank()) {
+                webLookupLabel = "Searching live web & news..."
+                val webRes = webSearch.search(prompt)
+                webLookupLabel = null
+                val formattedWeb = webSearch.formatForPrompt(webRes)
+                if (!formattedWeb.isNullOrBlank()) {
+                    worldParts.add(formattedWeb)
+                    scope.launch { snackbar.showSnackbar("Web: grounded with ${webRes.snippets.size} live sources") }
+                } else if (!webRes.error.isNullOrBlank()) {
+                    scope.launch { snackbar.showSnackbar("Web lookup skipped: ${webRes.error}") }
+                }
+            }
+            if (!useDoodle && prompt.isNotBlank() && knowledgePacks.any { it.enabled }) {
+                val kbHits = knowledgeBase.queryOffline(prompt, topK = 3, embedder = embedder)
+                knowledgeBase.formatForPrompt(kbHits)?.let { worldParts.add(it) }
+            }
+            val worldCtx = worldParts.joinToString("\n\n").ifBlank { null }
+
             val shouldSpeak = autoSpeak && voice.currentStatus().ttsLoaded
             var spokenOffset = 0
             try {
@@ -396,6 +427,7 @@ private fun SolaceAppRoot(
                     imageFilePath = imgPath,
                     recentHistory = recentSnapshot,
                     vaultContext = vaultCtx,
+                    worldContext = worldCtx,
                     doodleMode = useDoodle,
                 ).collect { ev ->
                     streamingText = ev.fullText
@@ -444,6 +476,7 @@ private fun SolaceAppRoot(
                     messages = messages + botMsg.copy(id = bid)
                 }
             } catch (_: CancellationException) {
+                webLookupLabel = null
                 val partial = streamingText.orEmpty().trim()
                 streamingText = null
                 if (partial.isNotBlank()) {
@@ -456,6 +489,7 @@ private fun SolaceAppRoot(
                     messages = messages + botMsg.copy(id = bid)
                 }
             } catch (t: Throwable) {
+                webLookupLabel = null
                 streamingText = null
                 val errMsg = ChatMessage(
                     personaId = activePersona.id,
@@ -540,6 +574,20 @@ private fun SolaceAppRoot(
         }
     }
 
+    val knowledgePackImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = knowledgeBase.importPackFromUri(uri)
+                knowledgePacks = knowledgeBase.listPacks()
+                res.onSuccess { p ->
+                    snackbar.showSnackbar("Imported offline pack '${p.title}' (${p.articleCount} articles)")
+                }.onFailure { e ->
+                    snackbar.showSnackbar("Pack import failed: ${e.message}")
+                }
+            }
+        }
+    }
+
     val modelImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             downloadJob?.cancel()
@@ -604,6 +652,8 @@ private fun SolaceAppRoot(
                             Text(activePersona.name, color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             val voiceTag = buildString {
                                 if (vaultStatus.linked) append(" · Vault(${vaultStatus.noteCount})")
+                                val activePacks = knowledgePacks.count { it.enabled }
+                                if (activePacks > 0) append(" · Wiki($activePacks)")
                                 if (embedderStatus.loaded) append(" · Semantic")
                                 if (voiceStatus.ttsLoaded) append(" · Kokoro")
                                 if (voiceStatus.sttLoaded) append(" · Whisper")
@@ -628,16 +678,39 @@ private fun SolaceAppRoot(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (activeTab == SolaceTab.CHAT) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (webMode) SolaceColors.Cyan.copy(alpha = 0.22f) else SolaceColors.Bg,
+                                    border = BorderStroke(1.dp, if (webMode) SolaceColors.Cyan else SolaceColors.Border),
+                                    modifier = Modifier.clickable {
+                                        webMode = !webMode
+                                        if (webMode) {
+                                            doodleMode = false
+                                            paintMode = false
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (webMode) "Web ON" else "Web",
+                                        color = if (webMode) SolaceColors.Cyan else SolaceColors.Muted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
                                     color = if (doodleMode) SolaceColors.Amber.copy(alpha = 0.22f) else SolaceColors.Bg,
                                     border = BorderStroke(1.dp, if (doodleMode) SolaceColors.Amber else SolaceColors.Border),
                                     modifier = Modifier.clickable {
                                         doodleMode = !doodleMode
-                                        if (doodleMode) paintMode = false
+                                        if (doodleMode) {
+                                            paintMode = false
+                                            webMode = false
+                                        }
                                     },
                                 ) {
                                     Text(
@@ -645,7 +718,7 @@ private fun SolaceAppRoot(
                                         color = if (doodleMode) SolaceColors.Amber else SolaceColors.Muted,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     )
                                 }
                                 Surface(
@@ -658,7 +731,10 @@ private fun SolaceAppRoot(
                                             activeTab = SolaceTab.MODELS
                                         } else {
                                             paintMode = !paintMode
-                                            if (paintMode) doodleMode = false
+                                            if (paintMode) {
+                                                doodleMode = false
+                                                webMode = false
+                                            }
                                         }
                                     },
                                 ) {
@@ -667,7 +743,7 @@ private fun SolaceAppRoot(
                                         color = if (paintMode) Color(0xFFA78BFA) else SolaceColors.Muted,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     )
                                 }
                             }
@@ -753,6 +829,7 @@ private fun SolaceAppRoot(
                                         installedPaintNames = ModelManager.PAINT_MODELS.filter { modelManager.isPaintModelInstalled(it.fileName) }.map { it.fileName }.toSet()
                                         kokoroInstalled = modelManager.isVoicePackInstalled("kokoro")
                                         whisperInstalled = modelManager.isVoicePackInstalled("whisper")
+                                        scope.launch { knowledgePacks = knowledgeBase.listPacks() }
                                     }
                                 },
                         ) {
@@ -790,9 +867,12 @@ private fun SolaceAppRoot(
                     pendingImagePath = pendingImagePath,
                     doodleMode = doodleMode,
                     paintMode = paintMode,
+                    webMode = webMode,
                     paintingStage = paintingStage,
+                    webLookupLabel = webLookupLabel,
                     onCancelDoodleMode = { doodleMode = false },
                     onCancelPaintMode = { paintMode = false },
+                    onCancelWebMode = { webMode = false },
                     onInspectPainting = { path ->
                         pendingImagePath = path
                         scope.launch { snackbar.showSnackbar("Attached painting — ask ${activePersona.name} what she thinks!") }
@@ -1051,6 +1131,8 @@ private fun SolaceAppRoot(
                     embedderStatus = embedderStatus,
                     installedEmbedFileNames = installedEmbedNames,
                     installedPaintFileNames = installedPaintNames,
+                    knowledgePacks = knowledgePacks,
+                    knowledgeAdbHint = knowledgeBase.getAdbPushHint(),
                     kokoroInstalled = kokoroInstalled,
                     whisperInstalled = whisperInstalled,
                     preferredBackend = preferredBackend,
@@ -1225,6 +1307,16 @@ private fun SolaceAppRoot(
                         if (installedPaintNames.isEmpty()) paintMode = false
                         ramInfo = modelManager.getDeviceRamInfo()
                     },
+                    onImportKnowledgePack = { knowledgePackImporter.launch(arrayOf("*/*")) },
+                    onToggleKnowledgePack = { pack, enabled ->
+                        knowledgeBase.setPackEnabled(pack.fileName, enabled)
+                        scope.launch { knowledgePacks = knowledgeBase.listPacks() }
+                    },
+                    onDeleteKnowledgePack = { pack ->
+                        knowledgeBase.deletePack(pack.file)
+                        scope.launch { knowledgePacks = knowledgeBase.listPacks() }
+                    },
+                    onSearchKnowledgePreview = { q -> knowledgeBase.queryOffline(q, topK = 3, embedder = embedder) },
                     onDownloadVoicePack = { vp ->
                         downloadJob?.cancel()
                         downloadLabel = "Downloading ${vp.title}..."

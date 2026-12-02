@@ -126,9 +126,12 @@ fun ChatScreen(
     vaultLinked: Boolean = false,
     doodleMode: Boolean = false,
     paintMode: Boolean = false,
+    webMode: Boolean = false,
     paintingStage: String? = null,
+    webLookupLabel: String? = null,
     onCancelDoodleMode: () -> Unit = {},
     onCancelPaintMode: () -> Unit = {},
+    onCancelWebMode: () -> Unit = {},
     onInspectPainting: (String) -> Unit = {},
     onSend: (String) -> Unit,
     onSendDoodle: (String) -> Unit = onSend,
@@ -149,12 +152,22 @@ fun ChatScreen(
     val accent = parseHexColor(persona.accentHex)
     var inputText by remember { mutableStateOf("") }
     var lightboxDoodle by remember { mutableStateOf<Pair<String, Bitmap>?>(null) }
-    val listState = rememberLazyListState()
+    val initialLastIdx = (messages.size - 1).coerceAtLeast(0)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialLastIdx)
+    var hasSnappedInitial by remember(persona.id) { mutableStateOf(false) }
 
-    LaunchedEffect(messages.size, streamingText?.length, paintingStage) {
-        val total = messages.size + (if (streamingText != null) 1 else 0) + (if (paintingStage != null) 1 else 0)
+    LaunchedEffect(messages.size, streamingText?.length, paintingStage, webLookupLabel) {
+        val total = messages.size +
+            (if (streamingText != null) 1 else 0) +
+            (if (paintingStage != null) 1 else 0) +
+            (if (webLookupLabel != null) 1 else 0)
         if (total > 0) {
-            runCatching { listState.animateScrollToItem(total - 1) }
+            if (!hasSnappedInitial) {
+                hasSnappedInitial = true
+                runCatching { listState.scrollToItem(total - 1, Int.MAX_VALUE) }
+            } else {
+                runCatching { listState.animateScrollToItem(total - 1) }
+            }
         }
     }
 
@@ -290,6 +303,35 @@ fun ChatScreen(
                 )
             }
 
+            if (webLookupLabel != null) {
+                item(key = "web_lookup") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 320.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0E1D24)),
+                        border = BorderStroke(1.dp, SolaceColors.Cyan.copy(alpha = 0.65f)),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = SolaceColors.Cyan,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = webLookupLabel,
+                                color = SolaceColors.Cyan,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+            }
+
             if (paintingStage != null) {
                 item(key = "painting_progress") {
                     Card(
@@ -413,11 +455,18 @@ fun ChatScreen(
             }
         }
 
-        // Doodle / Paint mode armed banner (one-shot for next prompt)
-        if (doodleMode || paintMode) {
-            val isPaint = paintMode
-            val bannerBg = if (isPaint) Color(0xFF1D152B) else Color(0xFF241C0D)
-            val bannerAccent = if (isPaint) Color(0xFFA78BFA) else SolaceColors.Amber
+        // Web / Doodle / Paint mode armed banner (one-shot for next prompt)
+        if (doodleMode || paintMode || webMode) {
+            val bannerBg = when {
+                webMode -> Color(0xFF0E1D24)
+                paintMode -> Color(0xFF1D152B)
+                else -> Color(0xFF241C0D)
+            }
+            val bannerAccent = when {
+                webMode -> SolaceColors.Cyan
+                paintMode -> Color(0xFFA78BFA)
+                else -> SolaceColors.Amber
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -426,10 +475,10 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (isPaint) {
-                        "Paint Mode ON — next prompt asks ${persona.name} to paint (512x512 offline)"
-                    } else {
-                        "Doodle Mode ON — next prompt asks ${persona.name} to sketch"
+                    text = when {
+                        webMode -> "Web Search ON — next prompt checks live Wikipedia, News & HN"
+                        paintMode -> "Paint Mode ON — next prompt asks ${persona.name} to paint (512x512 offline)"
+                        else -> "Doodle Mode ON — next prompt asks ${persona.name} to sketch"
                     },
                     color = bannerAccent,
                     fontWeight = FontWeight.Bold,
@@ -441,7 +490,13 @@ fun ChatScreen(
                     color = SolaceColors.Muted,
                     fontSize = 11.sp,
                     modifier = Modifier
-                        .clickable { if (isPaint) onCancelPaintMode() else onCancelDoodleMode() }
+                        .clickable {
+                            when {
+                                webMode -> onCancelWebMode()
+                                paintMode -> onCancelPaintMode()
+                                else -> onCancelDoodleMode()
+                            }
+                        }
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -449,13 +504,14 @@ fun ChatScreen(
 
         // Composer bar
         val modeAccent = when {
+            webMode -> SolaceColors.Cyan
             paintMode -> Color(0xFFA78BFA)
             doodleMode -> SolaceColors.Amber
             else -> accent
         }
         Surface(
             color = SolaceColors.Card,
-            border = BorderStroke(1.dp, if (doodleMode || paintMode) modeAccent.copy(alpha = 0.7f) else SolaceColors.Border),
+            border = BorderStroke(1.dp, if (doodleMode || paintMode || webMode) modeAccent.copy(alpha = 0.7f) else SolaceColors.Border),
         ) {
             Row(
                 modifier = Modifier
@@ -504,11 +560,12 @@ fun ChatScreen(
                     placeholder = {
                         Text(
                             text = when {
+                                webMode -> "Ask ${persona.name} (live web)..."
                                 paintMode -> "What should ${persona.name} paint?"
                                 doodleMode -> "What should ${persona.name} doodle?"
                                 else -> "Message ${persona.name}..."
                             },
-                            color = if (doodleMode || paintMode) modeAccent.copy(alpha = 0.85f) else SolaceColors.Muted,
+                            color = if (doodleMode || paintMode || webMode) modeAccent.copy(alpha = 0.85f) else SolaceColors.Muted,
                             fontSize = 12.sp,
                         )
                     },
@@ -542,6 +599,7 @@ fun ChatScreen(
                     ) {
                         Text(
                             text = when {
+                                webMode -> "Web"
                                 paintMode -> "Paint"
                                 doodleMode -> "Draw"
                                 else -> "Send"
@@ -1607,6 +1665,8 @@ fun ModelHubScreen(
     embedderStatus: EmbedderStatus,
     installedEmbedFileNames: Set<String>,
     installedPaintFileNames: Set<String>,
+    knowledgePacks: List<KnowledgePackInfo>,
+    knowledgeAdbHint: String,
     kokoroInstalled: Boolean,
     whisperInstalled: Boolean,
     preferredBackend: PreferredBackend,
@@ -1629,6 +1689,10 @@ fun ModelHubScreen(
     onDeleteEmbedModel: (EmbedModelSpec) -> Unit,
     onDownloadPaintModel: (PaintModelSpec) -> Unit,
     onDeletePaintModel: (PaintModelSpec) -> Unit,
+    onImportKnowledgePack: () -> Unit,
+    onToggleKnowledgePack: (KnowledgePackInfo, Boolean) -> Unit,
+    onDeleteKnowledgePack: (KnowledgePackInfo) -> Unit,
+    onSearchKnowledgePreview: suspend (String) -> List<KnowledgeHit>,
     onDownloadVoicePack: (VoicePackSpec) -> Unit,
     onLoadVoicePack: (VoicePackSpec) -> Unit,
     onDeleteVoicePack: (VoicePackSpec) -> Unit,
@@ -1915,6 +1979,107 @@ fun ModelHubScreen(
                                 Text("Delete", color = SolaceColors.Crimson, fontSize = 11.sp)
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Offline Knowledge Packs (Compressed SQLite FTS5 — 0 MB extra RAM)
+        var kbTestQuery by remember { mutableStateOf("") }
+        val kbTestHits by produceState<List<KnowledgeHit>>(initialValue = emptyList(), kbTestQuery, knowledgePacks) {
+            value = if (kbTestQuery.trim().length >= 2 && knowledgePacks.any { it.enabled }) {
+                onSearchKnowledgePreview(kbTestQuery.trim())
+            } else emptyList()
+        }
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Offline Knowledge Packs (${knowledgePacks.size})",
+                color = SolaceColors.Text,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
+                onClick = onImportKnowledgePack,
+                border = BorderStroke(1.dp, SolaceColors.Cyan),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text("Import .db", color = SolaceColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+            }
+        }
+        if (knowledgePacks.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = SolaceColors.Card),
+                border = BorderStroke(1.dp, SolaceColors.Border),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("No offline knowledge packs installed yet.", color = SolaceColors.Text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("Drop compressed SQLite FTS5 .db packs (Wikipedia, Philosophy, Psychology, Geopolitics, Dev) for 0-RAM offline recall:", color = SolaceColors.Muted, fontSize = 11.sp)
+                    Text(knowledgeAdbHint, color = SolaceColors.Cyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                }
+            }
+        } else {
+            for (pack in knowledgePacks) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = if (pack.enabled) SolaceColors.CardHi else SolaceColors.Card),
+                    border = BorderStroke(1.dp, if (pack.enabled) SolaceColors.Cyan else SolaceColors.Border),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(pack.title, color = SolaceColors.Text, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Text(
+                                text = "${pack.articleCount} articles · ${formatBytes(pack.sizeBytes)}",
+                                color = if (pack.enabled) SolaceColors.Cyan else SolaceColors.Muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(pack.domains, color = SolaceColors.Emerald, fontSize = 10.sp)
+                        Text(pack.description, color = SolaceColors.Muted, fontSize = 11.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                            Button(
+                                onClick = { onToggleKnowledgePack(pack, !pack.enabled) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (pack.enabled) SolaceColors.Cyan else SolaceColors.Bg
+                                ),
+                                border = if (!pack.enabled) BorderStroke(1.dp, SolaceColors.Border) else null,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (pack.enabled) "Active" else "Enable",
+                                    color = if (pack.enabled) SolaceColors.Bg else SolaceColors.Muted,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            TextButton(onClick = { onDeleteKnowledgePack(pack) }) {
+                                Text("Delete", color = SolaceColors.Crimson, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = kbTestQuery,
+                onValueChange = { kbTestQuery = it },
+                placeholder = { Text("Test instant offline FTS5 search (e.g. Stoicism, Taiwan, AI documentary)...", color = SolaceColors.Muted, fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                colors = solaceFieldColors(SolaceColors.Cyan),
+            )
+            for (hit in kbTestHits) {
+                Surface(
+                    color = SolaceColors.Bg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, SolaceColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        val yr = if (hit.year > 0) " · ${hit.year}" else ""
+                        Text("${hit.title} (${hit.domain}$yr)", color = SolaceColors.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text(hit.summary, color = SolaceColors.Text.copy(alpha = 0.85f), fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

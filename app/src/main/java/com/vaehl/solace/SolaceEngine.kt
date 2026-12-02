@@ -197,6 +197,7 @@ class SolaceEngine(private val context: Context) {
         imageFilePath: String? = null,
         recentHistory: List<ChatMessage> = emptyList(),
         vaultContext: String? = null,
+        worldContext: String? = null,
         doodleMode: Boolean = false,
     ): Flow<StreamEvent> = flow {
         val parts = mutableListOf<Content>()
@@ -217,6 +218,9 @@ class SolaceEngine(private val context: Context) {
                 append("[Relevant Obsidian Vault Notes — use naturally if helpful, do not quote raw brackets]\n")
                 append(vaultContext).append("\n\n")
             }
+            if (!worldContext.isNullOrBlank()) {
+                append(worldContext).append("\n\n")
+            }
             if (doodleMode) {
                 append(
                     """
@@ -232,7 +236,7 @@ class SolaceEngine(private val context: Context) {
                     """.trimIndent()
                 ).append("\n\n")
             }
-            if (!vaultContext.isNullOrBlank() || doodleMode) {
+            if (!vaultContext.isNullOrBlank() || !worldContext.isNullOrBlank() || doodleMode) {
                 append("[User Message]\n")
             }
             append(basePrompt)

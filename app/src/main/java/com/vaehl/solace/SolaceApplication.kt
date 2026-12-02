@@ -25,6 +25,12 @@ class SolaceApplication : Application() {
     lateinit var paintEngine: PaintEngine
         private set
 
+    lateinit var webSearch: WebSearchEngine
+        private set
+
+    lateinit var knowledgeBase: KnowledgeBase
+        private set
+
     override fun onCreate() {
         super.onCreate()
         db = SolaceDatabase(applicationContext)
@@ -34,5 +40,7 @@ class SolaceApplication : Application() {
         vault = ObsidianVaultBridge(applicationContext)
         embedder = SemanticEmbedder(applicationContext)
         paintEngine = PaintEngine(applicationContext)
+        webSearch = WebSearchEngine()
+        knowledgeBase = KnowledgeBase(applicationContext)
     }
 }
