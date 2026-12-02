@@ -64,17 +64,9 @@ class ModelManager(private val context: Context) {
     companion object {
         val EMBED_MODELS = listOf(
             EmbedModelSpec(
-                id = "embed-gemma-tensor-g5",
-                title = "EmbeddingGemma 270M (Pixel 10 Pro Tensor G5)",
-                subtitle = "AOT-compiled for Tensor G5 NPU — true semantic Obsidian recall even with zero shared words",
-                approxSize = "158 MB",
-                fileName = "embeddinggemma-2-text-270m_Google_Tensor_G5.litertlm",
-                downloadUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m_Google_Tensor_G5.litertlm",
-            ),
-            EmbedModelSpec(
                 id = "embed-gemma-universal",
-                title = "EmbeddingGemma 270M (Universal GPU/CPU)",
-                subtitle = "Universal on-device semantic embeddings for any Android device",
+                title = "EmbeddingGemma 270M (GPU/CPU)",
+                subtitle = "True semantic Obsidian recall on GPU/CPU — matches meaning even with zero shared words",
                 approxSize = "157 MB",
                 fileName = "embeddinggemma-2-text-270m.litertlm",
                 downloadUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
@@ -320,9 +312,19 @@ class ModelManager(private val context: Context) {
 
     fun getInstalledEmbedModel(): File? {
         val dir = getEmbedModelsDir()
+        // Auto-clean deprecated NPU-only AOT file so startup auto-load never trips on it.
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.contains("Tensor_G5", ignoreCase = true)) {
+                runCatching { f.delete() }
+            }
+        }
         return dir.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) && it.length() > 1_000_000L }
-            ?.sortedByDescending { it.name.contains("Tensor_G5", ignoreCase = true) }
+            ?.filter {
+                it.isFile &&
+                    it.name.endsWith(".litertlm", ignoreCase = true) &&
+                    !it.name.contains("Tensor_G5", ignoreCase = true) &&
+                    it.length() > 1_000_000L
+            }
             ?.firstOrNull()
     }
 
