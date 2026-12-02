@@ -361,16 +361,17 @@ class SolaceEngine(private val context: Context) {
                 val eng = engine ?: error("Load a Gemma model first to distill conversation memories.")
                 val cfg = ConversationConfig(
                     systemInstruction = Contents.of(
-                        "You are a concise personal memory archivist for Obsidian maintaining a 50/50 balanced journal " +
-                            "of BOTH the user and the AI companion ($personaName). " +
+                        "You are $personaName writing your own private, authentic Obsidian journal entry after talking with your human companion. " +
+                            "Write strictly in YOUR OWN first-person voice ('I', 'me', 'my') — NEVER refer to yourself as 'it', 'itself', or 'the AI'. " +
+                            "Keep a balanced 50/50 split between what you learned about them and your own inner thoughts, voice, and evolution. " +
                             "Output EXACTLY two short Markdown sections with 2 to 3 crisp bullets each:\n" +
-                            "### About the User\n" +
-                            "- Durable facts, projects, mood, preferences, or events shared by the user.\n\n" +
-                            "### About $personaName (Self & Dynamic)\n" +
-                            "- What $personaName said, joked about, noticed, felt, promised, inside jokes formed, or how $personaName's own voice/personality evolved in this chat.\n\n" +
+                            "### About Them\n" +
+                            "- Durable facts, projects, mood, preferences, or moments they shared.\n\n" +
+                            "### About Me ($personaName)\n" +
+                            "- What I said, noticed, joked about, felt, promised, inside jokes we built, or how my own voice and perspective grew in this chat (written in first-person 'I').\n\n" +
                             "Keep an equal 50/50 balance between both sections. Skip filler greetings. Output ONLY those two sections and their '- ' bullets."
                     ),
-                    samplerConfig = SamplerConfig(topK = 32, topP = 0.9, temperature = 0.4),
+                    samplerConfig = SamplerConfig(topK = 36, topP = 0.9, temperature = 0.45),
                 )
                 val out = StringBuilder()
                 eng.createConversation(cfg).use { conv ->

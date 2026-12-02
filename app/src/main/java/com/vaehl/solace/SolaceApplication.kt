@@ -31,6 +31,9 @@ class SolaceApplication : Application() {
     lateinit var knowledgeBase: KnowledgeBase
         private set
 
+    lateinit var telemetry: TelemetryMonitor
+        private set
+
     override fun onCreate() {
         super.onCreate()
         db = SolaceDatabase(applicationContext)
@@ -42,5 +45,6 @@ class SolaceApplication : Application() {
         paintEngine = PaintEngine(applicationContext)
         webSearch = WebSearchEngine()
         knowledgeBase = KnowledgeBase(applicationContext)
+        telemetry = TelemetryMonitor(applicationContext)
     }
 }

@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
                     paintEngine = app.paintEngine,
                     webSearch = app.webSearch,
                     knowledgeBase = app.knowledgeBase,
+                    telemetry = app.telemetry,
                 )
             }
         }
@@ -131,6 +132,7 @@ private fun SolaceAppRoot(
     paintEngine: PaintEngine,
     webSearch: WebSearchEngine,
     knowledgeBase: KnowledgeBase,
+    telemetry: TelemetryMonitor,
 ) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -145,6 +147,9 @@ private fun SolaceAppRoot(
     }
     val activePersona = personas.firstOrNull { it.id == activePersonaId } ?: personas.first()
     var showClearDialog by remember { mutableStateOf(false) }
+    var showStats by remember { mutableStateOf(false) }
+    var telemetryState by remember { mutableStateOf(telemetry.sampleAndGetState()) }
+    var activeKokoroSpan by remember { mutableStateOf<EngineSpan?>(null) }
 
     var messages by remember(activePersonaId) { mutableStateOf(db.listMessages(activePersonaId)) }
     var studioWorks by remember(activePersonaId) { mutableStateOf(db.listStudioWorks(activePersonaId)) }
@@ -205,7 +210,16 @@ private fun SolaceAppRoot(
 
     DisposableEffect(voice) {
         voice.onStatusChanged = { st ->
-            scope.launch(Dispatchers.Main) { voiceStatus = st }
+            scope.launch(Dispatchers.Main) {
+                val wasSpeaking = voiceStatus.isSpeaking
+                voiceStatus = st
+                if (st.isSpeaking && !wasSpeaking) {
+                    activeKokoroSpan = telemetry.beginSpan("Kokoro TTS", "CPU (ONNX)")
+                } else if (!st.isSpeaking && wasSpeaking) {
+                    activeKokoroSpan?.let { telemetry.endSpan(it, "Spoke reply") }
+                    activeKokoroSpan = null
+                }
+            }
         }
         voice.onMicLevel = { lvl ->
             scope.launch(Dispatchers.Main) { micLevel = lvl }
@@ -214,6 +228,18 @@ private fun SolaceAppRoot(
             voice.onStatusChanged = null
             voice.onMicLevel = null
         }
+    }
+
+    // 1 Hz background telemetry sampler (tracks live Watts, thermal, CPU, RAM, and per-tab mAh)
+    LaunchedEffect(Unit) {
+        while (true) {
+            telemetryState = withContext(Dispatchers.IO) { telemetry.sampleAndGetState() }
+            delay(1000L)
+        }
+    }
+
+    LaunchedEffect(activeTab, showStats) {
+        telemetry.setActiveTab(if (showStats) "Stats" else activeTab.label)
     }
 
     // Live device charging state monitor — SD-Turbo autonomous painting only prompts when charging
@@ -289,12 +315,17 @@ private fun SolaceAppRoot(
                 "${activePersona.name} is sketching on blank paper..."
             }
             try {
-                val res = engine.improviseStudioDoodle(
-                    persona = activePersona,
-                    inspirationContext = buildStudioInspiration(),
-                    recentStudioTitles = studioWorks.map { it.title },
-                    timeOfDayLabel = currentTimeOfDayLabel(),
-                )
+                val doodleSpan = telemetry.beginSpan("Gemma 4 LLM / Vision", engineStatus.activeBackend)
+                val res = try {
+                    engine.improviseStudioDoodle(
+                        persona = activePersona,
+                        inspirationContext = buildStudioInspiration(),
+                        recentStudioTitles = studioWorks.map { it.title },
+                        timeOfDayLabel = currentTimeOfDayLabel(),
+                    )
+                } finally {
+                    telemetry.endSpan(doodleSpan, "Studio Doodle")
+                }
                 res.onSuccess { d ->
                     val work = StudioWork(
                         personaId = activePersona.id,
@@ -369,12 +400,17 @@ private fun SolaceAppRoot(
                     engineStatus = engine.currentStatus()
                 }
 
-                val paintRes = paintEngine.paint(
-                    modelFile = paintFile,
-                    spec = paintSpec,
-                    prompt = comp.artPrompt,
-                    onStage = { st -> scope.launch(Dispatchers.Main) { studioBusyStage = st } },
-                )
+                val paintSpan = telemetry.beginSpan("SD-Turbo Paint", "ARM CPU")
+                val paintRes = try {
+                    paintEngine.paint(
+                        modelFile = paintFile,
+                        spec = paintSpec,
+                        prompt = comp.artPrompt,
+                        onStage = { st -> scope.launch(Dispatchers.Main) { studioBusyStage = st } },
+                    )
+                } finally {
+                    telemetry.endSpan(paintSpan, "Studio 512x512")
+                }
 
                 paintRes.onSuccess { pr ->
                     val work = StudioWork(
@@ -473,14 +509,23 @@ private fun SolaceAppRoot(
             return
         }
         if (isDistilling) return
+        val lastKey = "last_journaled_msg_id_${activePersona.id}"
+        val lastSavedId = appPrefs.getLong(lastKey, 0L)
+        val unjournaled = messages.filter { it.id > lastSavedId && (it.role == "user" || it.role == "assistant") }
+        if (unjournaled.isEmpty()) {
+            scope.launch { snackbar.showSnackbar("Everything in this chat is already journaled to Obsidian!") }
+            return
+        }
+        val maxId = unjournaled.maxOf { it.id }
         isDistilling = true
         scope.launch {
-            val res = engine.distillConversationToBullets(activePersona.name, messages)
+            val res = engine.distillConversationToBullets(activePersona.name, unjournaled)
             res.onSuccess { bullets ->
                 val writeRes = vault.appendJournalEntry(activePersona.name, bullets)
                 vaultStatus = vault.currentStatus()
                 writeRes.onSuccess { relPath ->
-                    snackbar.showSnackbar("Saved chat memories to Obsidian ($relPath)")
+                    appPrefs.edit().putLong(lastKey, maxId).apply()
+                    snackbar.showSnackbar("Saved ${unjournaled.size} new turns to Obsidian ($relPath)")
                 }.onFailure { err ->
                     snackbar.showSnackbar("Vault write error: ${err.message}")
                 }
@@ -537,12 +582,17 @@ private fun SolaceAppRoot(
                     engineStatus = engine.currentStatus()
                 }
 
-                val paintRes = paintEngine.paint(
-                    modelFile = paintFile,
-                    spec = paintSpec,
-                    prompt = comp.artPrompt,
-                    onStage = { st -> scope.launch(Dispatchers.Main) { paintingStage = st } },
-                )
+                val paintSpan = telemetry.beginSpan("SD-Turbo Paint", "ARM CPU")
+                val paintRes = try {
+                    paintEngine.paint(
+                        modelFile = paintFile,
+                        spec = paintSpec,
+                        prompt = comp.artPrompt,
+                        onStage = { st -> scope.launch(Dispatchers.Main) { paintingStage = st } },
+                    )
+                } finally {
+                    telemetry.endSpan(paintSpan, "Chat 512x512")
+                }
 
                 paintRes.onSuccess { pr ->
                     val sec = String.format(Locale.US, "%.1fs", pr.latencyMs / 1000f)
@@ -634,7 +684,12 @@ private fun SolaceAppRoot(
                 obsidianPlaybook = vault.getPlaybookText(),
             )
             val recallHits = if (vaultStatus.linked && prompt.isNotBlank()) {
-                vault.retrieveHybrid(prompt, topK = 3, embedder = embedder)
+                val embSpan = telemetry.beginSpan("EmbeddingGemma", embedderStatus.activeBackend.ifBlank { "GPU" })
+                try {
+                    vault.retrieveHybrid(prompt, topK = 3, embedder = embedder)
+                } finally {
+                    telemetry.endSpan(embSpan, "Vault recall")
+                }
             } else emptyList()
             val vaultCtx = if (recallHits.isNotEmpty()) {
                 recallHits.joinToString("\n") { h -> "- [${h.notePath} / ${h.heading}]: ${h.snippet}" }
@@ -651,7 +706,12 @@ private fun SolaceAppRoot(
             val worldParts = mutableListOf<String>()
             if (useWeb && prompt.isNotBlank()) {
                 webLookupLabel = "Searching live web & news..."
-                val webRes = webSearch.search(prompt)
+                val webSpan = telemetry.beginSpan("Knowledge / Web", "Network + CPU")
+                val webRes = try {
+                    webSearch.search(prompt)
+                } finally {
+                    telemetry.endSpan(webSpan, "Live Web lookup")
+                }
                 webLookupLabel = null
                 val formattedWeb = webSearch.formatForPrompt(webRes)
                 if (!formattedWeb.isNullOrBlank()) {
@@ -677,6 +737,7 @@ private fun SolaceAppRoot(
 
             val shouldSpeak = autoSpeak && voice.currentStatus().ttsLoaded
             var spokenOffset = 0
+            val llmSpan = telemetry.beginSpan("Gemma 4 LLM / Vision", engineStatus.activeBackend)
             try {
                 var finalReply = ""
                 var finalLat = 0L
@@ -764,6 +825,8 @@ private fun SolaceAppRoot(
                 )
                 val eid = db.insertMessage(errMsg)
                 messages = messages + errMsg.copy(id = eid)
+            } finally {
+                telemetry.endSpan(llmSpan, if (useDoodle) "Doodle reply" else "Chat reply")
             }
         }
     }
@@ -943,7 +1006,25 @@ private fun SolaceAppRoot(
                                 },
                                 color = if (engineStatus.loaded) SolaceColors.Emerald else SolaceColors.Amber,
                                 fontSize = 10.sp,
-                                modifier = Modifier.clickable { activeTab = SolaceTab.MODELS },
+                                modifier = Modifier.clickable {
+                                    showStats = false
+                                    activeTab = SolaceTab.MODELS
+                                },
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (showStats) SolaceColors.Cyan.copy(alpha = 0.22f) else SolaceColors.Bg,
+                            border = BorderStroke(1.dp, if (showStats) SolaceColors.Cyan else SolaceColors.Border),
+                            modifier = Modifier.clickable { showStats = !showStats },
+                        ) {
+                            Text(
+                                text = "Stats",
+                                color = if (showStats) SolaceColors.Cyan else SolaceColors.Muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                             )
                         }
                     }
@@ -1089,6 +1170,7 @@ private fun SolaceAppRoot(
                                 .weight(1f)
                                 .padding(horizontal = 2.dp)
                                 .clickable {
+                                    showStats = false
                                     activeTab = tab
                                     if (tab == SolaceTab.STUDIO) {
                                         hasUnseenStudioWork = false
@@ -1126,7 +1208,19 @@ private fun SolaceAppRoot(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            when (activeTab) {
+            if (showStats) {
+                AnalyticsScreen(
+                    state = telemetryState,
+                    engineStatus = engineStatus,
+                    embedderStatus = embedderStatus,
+                    voiceStatus = voiceStatus,
+                    onResetStats = {
+                        telemetry.resetSession()
+                        telemetryState = telemetry.sampleAndGetState()
+                    },
+                    onClose = { showStats = false },
+                )
+            } else when (activeTab) {
                 SolaceTab.CHAT -> ChatScreen(
                     persona = activePersona,
                     messages = messages,
@@ -1169,7 +1263,12 @@ private fun SolaceAppRoot(
                     onMicClick = {
                         if (voiceStatus.isListening) {
                             scope.launch {
-                                val res = voice.stopListeningAndTranscribe()
+                                val sttSpan = telemetry.beginSpan("Whisper STT", "CPU (ONNX)")
+                                val res = try {
+                                    voice.stopListeningAndTranscribe()
+                                } finally {
+                                    telemetry.endSpan(sttSpan, "Voice input")
+                                }
                                 res.onSuccess { text ->
                                     if (text.isNotBlank()) {
                                         sendPrompt(text)
@@ -1778,14 +1877,23 @@ private fun SolaceAppRoot(
                         Button(
                             onClick = {
                                 showClearDialog = false
+                                val lastKey = "last_journaled_msg_id_${activePersona.id}"
+                                val lastSavedId = appPrefs.getLong(lastKey, 0L)
+                                val unjournaled = messages.filter { it.id > lastSavedId && (it.role == "user" || it.role == "assistant") }
+                                if (unjournaled.isEmpty()) {
+                                    performClearChat()
+                                    scope.launch { snackbar.showSnackbar("Already journaled — cleared chat!") }
+                                    return@Button
+                                }
+                                val maxId = unjournaled.maxOf { it.id }
                                 isDistilling = true
-                                val snapshot = messages.toList()
                                 scope.launch {
-                                    val res = engine.distillConversationToBullets(activePersona.name, snapshot)
+                                    val res = engine.distillConversationToBullets(activePersona.name, unjournaled)
                                     res.onSuccess { bullets ->
                                         val w = vault.appendJournalEntry(activePersona.name, bullets)
                                         vaultStatus = vault.currentStatus()
                                         w.onSuccess { rel ->
+                                            appPrefs.edit().putLong(lastKey, maxId).apply()
                                             performClearChat()
                                             snackbar.showSnackbar("Journaled ($rel) & cleared chat!")
                                         }.onFailure { err ->
